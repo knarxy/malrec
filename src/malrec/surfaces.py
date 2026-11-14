@@ -51,6 +51,34 @@ log = logging.getLogger(__name__)
 # in tab order: safe_bets is the primary list, discover picks up after it
 SURFACES = ("safe_bets", "discover", "hidden_gems", "next_up", "coming_soon",
             "plan_to_watch", "side_stories", "this_season")
+
+
+def shown_surfaces() -> tuple[str, ...]:
+    """The tabs offered: SURFACES, without Hidden Gems while its titles fill
+    every Nth slot of Discover (config.discover_gems_every)."""
+    if settings().discover_gems_every > 0:
+        return tuple(s for s in SURFACES if s != "hidden_gems")
+    return SURFACES
+
+
+def interleave(main: list, extra: list, skip: set[int], every: int, limit: int,
+               key=lambda x: x) -> list:
+    """`main` with every `every`-th slot taken by the next of `extra`; nothing
+    whose key is in `skip`, nothing twice; either list fills in when the
+    other runs out."""
+    out: list = []
+    used = set(skip)
+    a, b = iter(main), iter(extra)
+    while len(out) < limit:
+        src = (b, a) if (len(out) + 1) % every == 0 else (a, b)
+        nxt = next((x for x in src[0] if key(x) not in used), None)
+        if nxt is None:
+            nxt = next((x for x in src[1] if key(x) not in used), None)
+        if nxt is None:
+            break
+        out.append(nxt)
+        used.add(key(nxt))
+    return out
 # surfaces ordered by rerank(); a filtered read re-runs it on the shortlist
 RERANKED = ("discover", "hidden_gems", "this_season", "safe_bets")
 # held to the user's release-age mix (rank.age_mix); This Season is new by
@@ -76,10 +104,13 @@ class SurfaceSpec:
 
     @property
     def novelty(self) -> float:
-        """The weight the rerank gives novelty; Hidden Gems' from config
-        (gems_novelty_weight, the benchmark's arms)."""
+        """The weight the rerank gives novelty: Discover's and Hidden Gems'
+        discovery dials from config (discover_novelty_weight,
+        gems_novelty_weight), the rest the spec's own."""
+        from .config import settings
+        if self.name == "discover":
+            return settings().discover_novelty_weight
         if self.name == "hidden_gems":
-            from .config import settings
             return settings().gems_novelty_weight
         return self.novelty_weight
 
@@ -136,8 +167,9 @@ def _user_mean(user_id: int) -> float:
 NEXT_UP_SQL = """
     SELECT DISTINCT ON (a.mal_id)
            a.mal_id, a.title, coalesce(f.franchise_id, a.mal_id) AS franchise_id,
-           a.mal_mean, a.mal_popularity,
-           prev.title AS after_title, prev_le.score AS after_score, prev.mal_id AS after_id
+           a.mal_mean, a.mal_popularity, a.start_date, a.mal_num_list_users AS members,
+           prev.title AS after_title, prev_le.score AS after_score, prev.mal_id AS after_id,
+           coalesce(prev_le.finished_at::timestamptz, prev_le.updated_at, now()) AS after_at
       FROM relation r            -- (src, dst, 'sequel'): dst is src's sequel; 'side_story' likewise
       JOIN list_entry prev_le ON prev_le.mal_id = r.src AND prev_le.user_id = %(uid)s
       JOIN anime prev ON prev.mal_id = r.src
@@ -145,7 +177,9 @@ NEXT_UP_SQL = """
       LEFT JOIN franchise f ON f.mal_id = a.mal_id
      WHERE r.relation_type = ANY(%(rels)s)
        AND prev_le.status = 'completed'
-       AND prev_le.score >= %(min_score)s
+       -- finished without a score counts as liked enough (as the implicit
+       -- rows do): the discovery tabs leave every sequel to this one
+       AND (prev_le.score >= %(min_score)s OR prev_le.score = 0)
        AND NOT EXISTS (SELECT 1 FROM list_entry le
                         WHERE le.user_id = %(uid)s AND le.mal_id = a.mal_id)
        AND NOT EXISTS (SELECT 1 FROM feedback fb
@@ -173,6 +207,7 @@ def _continuations(user_id: int, model: Model, limit: int,
     cands = score_candidates(user_id, model, rows, shortlist=limit * 4)
     by_id = {r["mal_id"]: r for r in rows}
     deltas = sequel_deltas() if format_classes == MAIN else None
+    model_pred = {c.mal_id: c.predicted for c in cands}     # before the anchor
     for c in cands:
         src = by_id.get(c.mal_id, {})
         if deltas is not None and src.get("after_score"):
@@ -186,7 +221,19 @@ def _continuations(user_id: int, model: Model, limit: int,
         c.final = c.predicted
         c.reasons = [{"kind": "continues", "title": src.get("after_title"),
                       "your_score": src.get("after_score")}]
-    cands.sort(key=lambda c: -c.final)
+    rule = (settings().next_up_order if format_classes == MAIN
+            else settings().side_stories_order)
+    today = dt.datetime.now(dt.UTC).date()
+    order = None
+    if rule == "learned" and format_classes == MAIN:
+        order = _learned_continuations(user_id, cands, by_id, model_pred, deltas, mu, today)
+    if order is None:
+        # the hand-set orders; "learned" without a trained ranker falls back to
+        # the fresh one it was measured against
+        order = continuation_order(
+            [c.final for c in cands], [by_id.get(c.mal_id, {}).get("start_date") for c in cands],
+            "fresh" if rule == "learned" else rule, today)
+    cands = [cands[k] for k in order]
     # one per franchise: only the earliest unwatched sequel is actionable
     seen, out = set(), []
     for c in cands:
@@ -195,6 +242,58 @@ def _continuations(user_id: int, model: Model, limit: int,
         seen.add(c.franchise_id)
         out.append(c)
     return out[:limit]
+
+
+def _learned_continuations(user_id: int, cands: list[Candidate], by_id: dict,
+                           model_pred: dict[int, float], deltas: dict | None, mu: float,
+                           today: dt.date) -> list[int] | None:
+    """Up Next's learned order (recsys/next_order.py) over the scored
+    candidates, or None while the active population model has none."""
+    from .recsys import next_order
+    ranker = next_order.active()
+    if ranker is None or not cands:
+        return None
+    offer = {c.mal_id: (by_id[c.mal_id]["after_id"],
+                        {"score": by_id[c.mal_id]["after_score"] or 0,
+                         "at": by_id[c.mal_id]["after_at"]}) for c in cands}
+    feats = [next_order.candidate(c.mal_id, offer, model_pred[c.mal_id], by_id[c.mal_id], deltas)
+             for c in cands]
+    n_list = int(scalar("SELECT count(*) FROM list_entry WHERE user_id = %s", (user_id,)) or 0)
+    s = ranker.score(next_order.features(feats, mu, n_list, today.toordinal()))
+    return [int(k) for k in np.argsort(-s, kind="stable")]
+
+
+FRESH_DAYS = 365.0      # how fast a continuation's freshness fades ("fresh")
+
+
+def continuation_order(final: list[float], start: list, rule: str, today: dt.date) -> list[int]:
+    """The order Up Next or Side Stories shows its titles in (positions into
+    `final`): by the prediction (served); the newest first (newest); the
+    two averaged by rank (blend); or the prediction plus a point for a title
+    that began airing `today`, fading over FRESH_DAYS (fresh). Who goes on
+    with a story mostly starts the season that just came out: newest-first
+    put 60 % of the continuations users began next in Up Next's first 5,
+    against 40 % served (experiments/bench.py, un_T, 2026-11-08)."""
+    import math
+    n = len(final)
+    served = sorted(range(n), key=lambda k: -final[k])
+    if rule == "served":
+        return served
+
+    def day(k):
+        return start[k].toordinal() if start[k] else 0
+    newest = sorted(range(n), key=lambda k: (-day(k), -final[k]))
+    if rule == "newest":
+        return newest
+    if rule == "blend":
+        rs = {k: i for i, k in enumerate(served)}
+        rn = {k: i for i, k in enumerate(newest)}
+        return sorted(range(n), key=lambda k: (rs[k] + rn[k], -final[k]))
+    if rule == "fresh":
+        t = today.toordinal()
+        return sorted(range(n), key=lambda k: -(final[k] + (
+            math.exp(-max(t - day(k), 0) / FRESH_DAYS) if start[k] else 0.0)))
+    raise ValueError(f"unknown continuation order {rule!r}")
 
 
 SEQUEL_SHRINK = 20.0
@@ -264,7 +363,8 @@ def _this_season(user_id: int, model: Model, spec: SurfaceSpec, limit: int
     pool = score_candidates(user_id, model, rows, shortlist=limit * 4)
     seen: list[Candidate] = []
     return pool, rerank(pool, spec.novelty, spec.diversity_weight, limit,
-                        considered=seen, profile=genre_profile(user_id)), seen
+                        considered=seen, profile=genre_profile(user_id),
+                        adjust=passed_over(user_id)), seen
 
 
 _derived: dict = {"at": 0.0, "ids": frozenset()}
@@ -284,6 +384,132 @@ def derived_ids() -> frozenset[int]:
             "SELECT DISTINCT src FROM relation"
             " WHERE relation_type IN ('parent_story', 'full_story')")))
     return _derived["ids"]
+
+
+_sequels: dict = {"at": 0.0, "ids": frozenset()}
+
+# Every title with a main-format prequel, however many steps back and
+# through any format (as prerequisites() walks): what Up Next is for.
+SEQUELS_SQL = """
+    WITH RECURSIVE chain AS (
+        SELECT r.src AS title, r.dst AS pre, 1 AS depth
+          FROM relation r
+         WHERE r.relation_type = 'prequel' AND r.dst <> r.src
+        UNION
+        SELECT c.title, r.dst, c.depth + 1
+          FROM chain c
+          JOIN relation r ON r.src = c.pre AND r.relation_type = 'prequel'
+         WHERE c.depth < 12 AND r.dst <> c.title)
+    SELECT DISTINCT c.title AS mal_id
+      FROM chain c JOIN anime p ON p.mal_id = c.pre
+     WHERE format_class(p.media_type) = 'main'
+"""
+
+# A film, OVA or special that MAL lists as another version of a title the
+# user has started: the same story told again (Code Geass I, the Berserk
+# films, Gintama's arc films, Evangelion's Rebuild). A remake as a series
+# (Trigun Stampede, the new Spice and Wolf) stays: that is a new watch.
+RETOLD_SQL = """
+    SELECT DISTINCT r.src AS mal_id
+      FROM relation r
+      JOIN anime a ON a.mal_id = r.src
+      JOIN list_entry le ON le.mal_id = r.dst AND le.user_id = %s
+                        AND le.status <> 'plan_to_watch'
+     WHERE r.relation_type = 'alternative_version'
+       AND a.media_type IN ('movie', 'special', 'tv_special', 'ova')
+"""
+
+
+def known_story_ids(user_id: int) -> frozenset[int]:
+    """What Safe Bets, Discover and Hidden Gems leave out as more of a story
+    the user knows rather than a discovery: every sequel - with its prequels
+    completed it belongs to Up Next, which shows the next one, and one whose
+    prequel the user rated low is no pick at all - and the film retellings of
+    what they have started. On 2026-11-06 these held 8 % of the three tabs'
+    top 20s (Uma Musume's second and third seasons, Bleach's last arc, Code
+    Geass I, Berserk's Memorial Edition...). Prequel films (Jujutsu Kaisen 0)
+    stay: no other tab shows them. The sequel set is cached for a day."""
+    return sequel_ids() | {r["mal_id"] for r in query(RETOLD_SQL, (user_id,))}
+
+
+def sequel_ids() -> frozenset[int]:
+    """Every title with a main-format prequel (SEQUELS_SQL), cached for a
+    day: no discovery tab shows them, so their learned orders do not learn
+    from them either (recsys/ltr.py train_for_active)."""
+    import time
+    if not _sequels["ids"] or time.time() - _sequels["at"] > 86400:
+        _sequels.update(at=time.time(), ids=frozenset(r["mal_id"] for r in query(SEQUELS_SQL)))
+    return _sequels["ids"]
+
+
+# A card the user has had on screen on many days and still not touched -
+# not added, rated or turned down - is one they have decided against for now:
+# on 2026-11-06 the reference profile's Safe Bets had led with the same eight
+# titles for four weeks (Angel Beats! seen on 21 days), with 6 of 98 titles
+# ever seen acted on. Each such title loses up to passed_over_penalty points
+# of its order key, so the top of a tab turns over ("impression
+# discounting"); it is an ordering effect only - nothing is learned about
+# the user's taste from it, and it fades as the days leave the window.
+PASSED_GRACE = 3        # days on screen before it starts to count
+PASSED_SCALE = 4.0      # then 1 - exp(-(days - grace) / scale) of the penalty
+PASSED_WINDOW = 90      # days of views that count
+
+PASSED_SQL = """
+    SELECT mal_id, count(DISTINCT day) AS days
+      FROM app_event
+     WHERE user_id = %s AND kind = 'card_seen' AND surface = ANY(%s)
+       AND day >= current_date - %s
+     GROUP BY mal_id
+    HAVING count(DISTINCT day) > %s
+"""
+
+
+def passed_over(user_id: int) -> dict[int, float]:
+    """Order-key adjustment (negative points) per title the user has seen on
+    more than PASSED_GRACE days in the discovery tabs without acting on it;
+    a title they acted on has left those tabs, so every one still there
+    counts. Empty when passed_over_penalty is 0."""
+    import math
+    pen = settings().passed_over_penalty
+    if pen <= 0:
+        return {}
+    rows = query(PASSED_SQL, (user_id, list(RERANKED), PASSED_WINDOW, PASSED_GRACE))
+    return {r["mal_id"]: -pen * (1.0 - math.exp(-(r["days"] - PASSED_GRACE) / PASSED_SCALE))
+            for r in rows}
+
+
+KNOWN_RANK = 300        # popularity rank up to which a title is one everyone has met
+KNOWN_AGE = 2           # years since release from which it counts
+
+
+def known_already(titles, share: float, ref_year: int) -> dict[int, float]:
+    """Order-key adjustment (negative points) for Safe Bets' titles the user
+    has surely come across: `titles` are (mal_id, popularity rank, release
+    year); each loses known_penalty x `share` (the ranking share) per log10
+    step inside the KNOWN_RANK most popular, from KNOWN_AGE years after its
+    release. Empty when known_penalty is 0."""
+    import math
+    pen = settings().known_penalty * share
+    if pen <= 0:
+        return {}
+    out = {}
+    for mal_id, popularity, year in titles:
+        if not popularity or year is None or ref_year - year < KNOWN_AGE:
+            continue
+        steps = math.log10(KNOWN_RANK) - math.log10(max(popularity, 1))
+        if steps > 0:
+            out[mal_id] = -pen * steps
+    return out
+
+
+def _adjusted(surface: str, user_id: int, titles, share: float) -> dict[int, float]:
+    """What a tab's rerank adds to some titles' keys: passed_over, and in
+    Safe Bets known_already."""
+    adjust = passed_over(user_id)
+    if surface == "safe_bets" and settings().known_penalty > 0:
+        known = known_already(titles, share, dt.datetime.now(dt.UTC).year)
+        adjust = {m: adjust.get(m, 0.0) + known.get(m, 0.0) for m in {*adjust, *known}}
+    return adjust
 
 
 def dismissed_franchises(user_id: int) -> set[int]:
@@ -312,22 +538,29 @@ def continuation_ids(user_id: int) -> set[int]:
         "SELECT mal_id FROM recommendation WHERE user_id=%s AND surface='next_up'", (user_id,))}
 
 
-def _hidden_gems(user_id: int, model: Model, spec: SurfaceSpec, limit: int
-                 ) -> tuple[list[Candidate], list[Candidate], list[Candidate]]:
+def _gem_rows(user_id: int, skip: set[int], gone: set[int]) -> list[dict]:
+    """Hidden Gems' candidates: eligible from its lower scorer bar, in its
+    pool (recsys/popularity.py), less `skip` and dismissed franchises."""
     from .recsys.popularity import gem_ids
-    skip, gone = continuation_ids(user_id) | derived_ids(), dismissed_franchises(user_id)
+    spec = SPECS["hidden_gems"]
     gems = gem_ids(settings().gems_popularity)
-    rows = [r for r in retrieve(user_id, min_scorers=spec.min_scorers,
-                                media_types=spec.formats)
+    return [r for r in retrieve(user_id, min_scorers=spec.min_scorers, media_types=spec.formats)
             if r["mal_id"] in gems and r["mal_id"] not in skip
             and r["franchise_id"] not in gone]
+
+
+def _hidden_gems(user_id: int, model: Model, spec: SurfaceSpec, limit: int
+                 ) -> tuple[list[Candidate], list[Candidate], list[Candidate]]:
+    skip = continuation_ids(user_id) | derived_ids() | known_story_ids(user_id)
+    rows = _gem_rows(user_id, skip, dismissed_franchises(user_id))
     from .recsys.ltr import context_for
     pool = score_candidates(user_id, model, rows, shortlist=settings().shortlist_size,
                             learned=context_for(user_id, model, "hidden_gems"))
     seen: list[Candidate] = []
     return pool, rerank(pool, spec.novelty, spec.diversity_weight, limit,
                         considered=seen, profile=genre_profile(user_id),
-                        ages=user_age_mix(user_id)), seen
+                        ages=user_age_mix(user_id),
+                        adjust=passed_over(user_id)), seen
 
 
 PTW_SQL = """
@@ -452,7 +685,7 @@ def long_memory_model(user_id: int, model):
 
 def build_surface(user_id: int, surface: str = "discover", limit: int = 50,
                   model: Model | None = None, run_id: int | None = None,
-                  persist: bool = True) -> list[Candidate]:
+                  persist: bool = True, log: bool = True) -> list[Candidate]:
     if surface not in SPECS:
         raise ValueError(f"unknown surface {surface!r}; expected one of {sorted(SPECS)}")
     spec = SPECS[surface]
@@ -474,7 +707,8 @@ def build_surface(user_id: int, surface: str = "discover", limit: int = 50,
     elif surface == "hidden_gems":
         pool, cands, seen = _hidden_gems(user_id, model, spec, limit)
     else:
-        skip, gone = continuation_ids(user_id) | derived_ids(), dismissed_franchises(user_id)
+        skip = continuation_ids(user_id) | derived_ids() | known_story_ids(user_id)
+        gone = dismissed_franchises(user_id)
         rows = [r for r in retrieve(user_id, min_scorers=spec.min_scorers,
                                     media_types=spec.formats)
                 if r["mal_id"] not in skip and r["franchise_id"] not in gone]
@@ -482,6 +716,7 @@ def build_surface(user_id: int, surface: str = "discover", limit: int = 50,
         if surface == "safe_bets" and settings().safe_bets_memory_mix > 0:
             long_model = long_memory_model(user_id, model)
             mix = settings().safe_bets_memory_mix if long_model is not None else 0.0
+        taken: set[int] = set()
         if surface == "discover":
             # Both rank the same pool the same way, so without this 16-19 of
             # the top 20 were shared. Safe Bets keeps the sure things;
@@ -502,7 +737,22 @@ def build_surface(user_id: int, surface: str = "discover", limit: int = 50,
             pool = [c for c in pool if c.predicted >= mean_shown + floor]
         cands = rerank(pool, spec.novelty, spec.diversity_weight, limit,
                        considered=seen, profile=genre_profile(user_id),
-                       ages=user_age_mix(user_id))
+                       ages=user_age_mix(user_id),
+                       adjust=_adjusted(surface, user_id,
+                                        ((c.mal_id, c.row.get("mal_popularity"),
+                                          c.row.get("season_year")) for c in pool),
+                                        pool[0].personal_share if pool else 0.0))
+        every = settings().discover_gems_every
+        if surface == "discover" and every > 0:
+            # one discovery tab: every Nth slot from Hidden Gems' own list,
+            # kept under its name for filtered reads (read_ranked) but logged
+            # as shown only here
+            gems = build_surface(user_id, "hidden_gems", limit=limit, model=model,
+                                 run_id=run_id, persist=persist, log=False)
+            for g in gems:
+                if not any(r.get("kind") == "deep_cut" for r in g.reasons):
+                    g.reasons.append({"kind": "deep_cut"})
+            cands = interleave(cands, gems, taken, every, limit, key=lambda c: c.mal_id)
 
     # What is kept for re-ranking: the best of the scored pool, plus anything
     # that made the default list from further down.
@@ -537,7 +787,7 @@ def build_surface(user_id: int, surface: str = "discover", limit: int = 50,
             if drivers:
                 c.reasons.append(drivers)
     if persist:
-        save(user_id, surface, cands, run_id, kept, nov_scale, limit)
+        save(user_id, surface, cands, run_id, kept, nov_scale, limit, log=log)
     return cands
 
 
@@ -546,7 +796,7 @@ SAVE_LOCK = 4_271_102       # pg_advisory_xact_lock(SAVE_LOCK, user): one save p
 
 def save(user_id: int, surface: str, cands: list[Candidate], run_id: int | None,
          kept: list[Candidate] | None = None, nov_scale: float = 1.0,
-         build_limit: int = BUILD_LIMIT) -> None:
+         build_limit: int = BUILD_LIMIT, log: bool = True) -> None:
     pool = kept
     kept = cands if kept is None else kept
     with conn() as c, c.cursor() as cur:
@@ -577,13 +827,14 @@ def save(user_id: int, surface: str, cands: list[Candidate], run_id: int | None,
               c_.risk)
              for i, c_ in enumerate(kept, 1)],
         )
-        # the impression log behind `malrec learn-weights`
-        cur.executemany(
-            "INSERT INTO rec_log (user_id, surface, mal_id, rank, predicted, relevance_z,"
-            " novelty, personal_share) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
-            [(user_id, surface, c_.mal_id, i, c_.predicted, c_.relevance_z, c_.novelty,
-              c_.personal_share) for i, c_ in enumerate(cands[:50], 1)],
-        )
+        # the impression log behind `malrec learn-weights`: what a tab shows
+        if log:
+            cur.executemany(
+                "INSERT INTO rec_log (user_id, surface, mal_id, rank, predicted, relevance_z,"
+                " novelty, personal_share) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+                [(user_id, surface, c_.mal_id, i, c_.predicted, c_.relevance_z, c_.novelty,
+                  c_.personal_share) for i, c_ in enumerate(cands[:50], 1)],
+            )
         c.commit()
 
 
@@ -596,7 +847,8 @@ def build_all(user_id: int, limit: int = BUILD_LIMIT) -> dict[str, int]:
     out = {}
     # next_up first (the discovery lists leave its titles to it), then
     # safe_bets before discover (which starts where safe_bets ends)
-    for s in ("next_up",) + tuple(x for x in SURFACES if x != "next_up"):
+    # (Hidden Gems inside Discover is built by Discover's build)
+    for s in ("next_up",) + tuple(x for x in shown_surfaces() if x != "next_up"):
         out[s] = len(build_surface(user_id, s, limit=limit, model=model, run_id=run_id))
     execute("UPDATE app_user SET built_from = %s WHERE id = %s", (built_from, user_id))
     return out
@@ -700,6 +952,48 @@ def mark_shared(user_id: int, surface: str, items: list[dict]) -> list[dict]:
     return items
 
 
+def _readable(rows: list[dict], surface: str, filters: Filters) -> list[dict]:
+    """A stored shortlist less what is on the list now (Plan to Watch: only
+    what is planned) and what the filters leave out."""
+    if surface != "plan_to_watch":
+        rows = [r for r in rows if r["list_status"] is None]
+    else:
+        rows = [r for r in rows if r["list_status"] == "plan_to_watch"]
+    return [r for r in rows if filters.keep(r)]
+
+
+def _reranked(user_id: int, surface: str, rows: list[dict], filters: Filters,
+              upto: int) -> list[tuple[dict, float]]:
+    """A RERANKED surface's stored shortlist re-ranked as the build did:
+    (row, final key), at least `upto` long where the rows allow."""
+    if not rows:
+        return []
+    spec = SPECS[surface]
+    by_id = {r["mal_id"]: r for r in rows}
+    cands = []
+    for r in rows:
+        rel = float(relevance_bonus(_Share(r["personal_share"]),
+                                    np.array([r["relevance_z"]]))[0])
+        cands.append(Candidate(
+            mal_id=r["mal_id"], title=r["title"], franchise_id=r["franchise_id"],
+            predicted=r["predicted"], novelty=r["novelty"], final=r["predicted"] + rel,
+            relevance=rel, relevance_z=r["relevance_z"],
+            personal_share=r["personal_share"], bonus=r["bonus"] or 0.0,
+            row={"mal_genres": r["mal_genres"]}))
+    ages = (user_age_mix(user_id, {r["mal_id"]: r["season_year"] for r in rows})
+            if surface in AGED else None)
+    # same novelty scale and cut-off as the build, so an unfiltered read
+    # reproduces the stored list exactly
+    scale = rows[0]["novelty_scale"]
+    ranked = rerank(cands, spec.novelty * scale, spec.diversity_weight,
+                    limit=max(upto, rows[0]["build_limit"]), scale_novelty=False,
+                    profile=genre_profile(user_id, filters.exclude_genres), ages=ages,
+                    adjust=_adjusted(surface, user_id,
+                                     ((r["mal_id"], r["mal_popularity"], r["season_year"])
+                                      for r in rows), float(rows[0]["personal_share"])))
+    return [(by_id[c.mal_id], c.final) for c in ranked]
+
+
 def read_ranked(user_id: int, surface: str, limit: int = 30, offset: int = 0,
                 filters: Filters | None = None) -> list[dict]:
     """The surface narrowed by filters, re-ranked the way it was built.
@@ -713,35 +1007,27 @@ def read_ranked(user_id: int, surface: str, limit: int = 30, offset: int = 0,
         return items if surface == "plan_to_watch" else [
             it for it in items if it.get("list_status") is None]
     filters = filters or Filters()
-    if surface != "plan_to_watch":
-        rows = [r for r in rows if r["list_status"] is None]
-    else:
-        rows = [r for r in rows if r["list_status"] == "plan_to_watch"]
-    rows = [r for r in rows if filters.keep(r)]
+    rows = _readable(rows, surface, filters)
     if not rows:            # the filters (or the user's list) left nothing of the shortlist
         return []
-    spec = SPECS[surface]
-    if surface in RERANKED:
-        by_id = {r["mal_id"]: r for r in rows}
-        cands = []
-        for r in rows:
-            rel = float(relevance_bonus(_Share(r["personal_share"]),
-                                        np.array([r["relevance_z"]]))[0])
-            cands.append(Candidate(
-                mal_id=r["mal_id"], title=r["title"], franchise_id=r["franchise_id"],
-                predicted=r["predicted"], novelty=r["novelty"], final=r["predicted"] + rel,
-                relevance=rel, relevance_z=r["relevance_z"],
-                personal_share=r["personal_share"], bonus=r["bonus"] or 0.0,
-                row={"mal_genres": r["mal_genres"]}))
-        ages = (user_age_mix(user_id, {r["mal_id"]: r["season_year"] for r in rows})
-                if surface in AGED else None)
-        # same novelty scale and cut-off as the build, so an unfiltered read
-        # reproduces the stored list exactly
-        scale = rows[0]["novelty_scale"] if rows else 1.0
-        ranked = rerank(cands, spec.novelty * scale, spec.diversity_weight,
-                        limit=max(offset + limit, rows[0]["build_limit"]), scale_novelty=False,
-                        profile=genre_profile(user_id, filters.exclude_genres), ages=ages)
-        ordered = [(by_id[c.mal_id], c.final) for c in ranked]
+    every = settings().discover_gems_every
+    if surface == "discover" and every > 0:
+        # one discovery tab: re-ranked as built, Discover's and Hidden Gems'
+        # shortlists each on its own, every Nth slot from the latter
+        gems = _reranked(user_id, "hidden_gems",
+                         _readable(query(CAND_SQL, (user_id, "hidden_gems")), "hidden_gems",
+                                   filters), filters, offset + limit)
+        for r, _ in gems:
+            if not any(x.get("kind") == "deep_cut" for x in (r["reasons"] or [])):
+                r["reasons"] = [*(r["reasons"] or []), {"kind": "deep_cut"}]
+        taken = {r["mal_id"] for r in query(
+            "SELECT mal_id FROM recommendation WHERE user_id=%s AND surface='safe_bets'",
+            (user_id,))}
+        ordered = interleave(_reranked(user_id, surface, rows, filters, offset + limit), gems,
+                             taken, every, max(offset + limit, rows[0]["build_limit"]),
+                             key=lambda t: t[0]["mal_id"])
+    elif surface in RERANKED:
+        ordered = _reranked(user_id, surface, rows, filters, offset + limit)
     else:
         ordered = [(r, r["predicted"]) for r in rows]
     out = []

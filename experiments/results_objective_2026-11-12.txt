@@ -1,0 +1,375 @@
+What the learned orders learn, and what a change to it would do (2026-11-12, branch testing).
+
+Question (owner, 2026-11-12): the learned orders decide by MAL's score, age, popularity and
+co-occurrence; the personal prediction has under 1 % of their gain. Why - is the model too weak,
+badly calibrated, the wrong kind of input, or do the labels say something other than "liked"?
+And what would put more titles in the lists that a user does not know yet, starts and likes?
+
+How it was measured. experiments/exp_dump.py writes Safe Bets' candidates once per query with
+the ranker's features, further columns and what became of each title after the cutoff (the
+benchmark's users, cutoff 2026-04-11, honest future: bulk-logged entries left out; 600 held-out
+users per group, and the stacker users' training queries exactly as ltr.train_tabs forms them).
+experiments/exp_objective.py reads the files: a question about labels, features or the objective
+takes minutes on a laptop instead of a retraining of every learned order (1 h 50 min).
+exp_dump_extra.py adds columns that need no fitted model (content, Plan to Watch counts),
+exp_next.py a next-watch model's scores. "Sandbox" below: an arm's order is the shortlist by
+(1 - w) z(key) + w z(ranker) at the tab's weight, one title per franchise - the benchmark's mix
+without the genre and age balance of rank.rerank; "age-matched": every arm reordered to the
+base arm's release-age mix at every length, so a move to the new season cannot pass for a gain.
+A * marks a paired change beyond two standard errors. The sandbox screens; the benchmark decides.
+
+
+== 1. What the labels are made of ==================================================================
+
+Hypothesis: a query's labels say almost only whether a title was begun; whether it was liked
+once begun is a small part of them, and that part is all the personal prediction is built for.
+Expected: begun about 1 % of a shortlist; the ranker tells begun from not begun well (AUC > .75),
+the prediction hardly (< .62); among the rated the prediction tells liked from not liked better
+than the ranker.
+
+Per Safe Bets shortlist of 600 (held-out users, half a year after the cutoff):
+
+  entries shown   begun          rated   liked   liked of rated
+  25              7.2  (1.2 %)   5.7     3.3     .57
+  150             8.0  (1.3 %)   6.3     3.6     .57
+  400             9.2  (1.5 %)   7.2     4.1     .56
+
+AUC within a user's shortlist (ties a half; mean over users / pooled over pairs; 600 users at
+25 entries, the first 200 at 150 and 400 at 400):
+
+                       begun after the cutoff      liked, among the rated
+  signal               25      150     400         25      150     400
+  learned order        .78     .81     .81         .67     .67     .64
+  hand key             .70     .70     .71         .66     .72     .70
+  prediction (shown)   .58     .55     .59         .745    .80     .76
+  personal part        .58     .66     .63         .745    .79     .74
+  MAL mean             .65     .65     .65         .746    .77     .73
+  trend (sample's      .79     .78     .77         .57     .58     .55
+   last half year)
+  relevance (z)        .63     .70     .74         .50     .50     .51
+
+The served top 50 in thirds of the prediction (150 entries, 600 users):
+
+  third    begun    liked of rated    disliked
+  low      .072     .66               .0087
+  mid      .053     .73               .0039
+  high     .061     .82               .0035
+
+Read: confirmed. 98.7 % of a query is "not begun", and what tells begun from not begun is how
+much the sample is watching a title just now, MAL's score, age and co-occurrence - not the
+prediction, which says nothing about it (AUC .55-.58; flat across the thirds). What the
+prediction is for it does: among the rated it orders liked over not liked better than the
+learned order (.745-.80 against .67), as well as MAL's mean at 25 entries and .03 better from
+150. So the order does not ignore a weak model; the labels ask a question the model does not
+answer. Calibration and the feature's form are not the cause: any monotone reading of the
+prediction has the same AUC.
+
+Can the prediction's part be added back? b * z(prediction) on the served order (sandbox, 600
+users per group):
+
+         25 entries                    150 entries                   400 entries
+  b      hit10    r50      like50     hit10    r50      like50      hit10    r50      like50
+  .15    +.000    -.002    +.006      -.003*   -.008*   +.004       -.002    -.005    +.007
+  .3     -.001    -.004    +.011*     -.005*   -.018*   +.013*      -.005*   -.013*   +.014*
+  .5     -.001    -.010    +.013*     -.006*   -.028*   +.011*      -.008*   -.026*   +.019*
+  .8     -.004*   -.022*   +.017*     -.009*   -.047*   +.020*      -.011*   -.044*   +.029*
+
+(bad10 -.0005 to -.0018 throughout.) A trade along the same line as every earlier reading
+(results_core_2026-11-06.txt): more of the watched picks liked, fewer picks watched. The learned
+order already sits where the hits are most; no weight of the prediction finds more. Not taken.
+
+
+== 2. What the benchmark's groups stand for ========================================================
+
+The app's accounts (production, read-only aggregate, 2026-11-12; 14 with a list):
+
+  ratings        accounts   entries (mean)   on Plan to Watch   started in the last half year
+  61             1          63               0                  50
+  158-180        2          376              143                43
+  216-388        4          556              228                107
+  534-681        5          784              151                43
+  1,057-2,477    2          2,203            401                39
+
+No account has under 60 ratings; eleven of fourteen have more than 200. The benchmark's sampled
+groups show the model a random 25 / 150 / 400 entries of lists that are mostly longer and take
+the entries it was not shown out of the candidates, as known. Neither half of that is how
+production meets a list: it sees the whole list, and knows of a title only what the list says.
+
+(a) More of the list finds more. The same 400 held-out users, shown 150 and 400 of their entries
+(served Safe Bets, recall of the liked titles among the candidates):
+
+  metric    150      400      change
+  hit10     .0755    .0830    +.0075 +- .0076
+  r50       .432     .479     +.047  +- .023
+  r50old    .425     .464     +.039  +- .031
+  like50    .714     .713     -.001
+
+So the 25 / 150 groups understate what a long list gets, and the learned orders train on
+budgets of 10 to 400 entries (two of five per user), never on a whole list: log_n and the taste
+features of an app account lie past what training saw. bench.py --whole N adds a group of N
+held-out users on their whole list before the cutoff (from 60 entries); see section 6.
+
+(b) A list that is not complete. The same queries with the entries the model was not shown left
+in as candidates ("inc" sets: the user has seen them, the list does not say so):
+
+  entries shown   top 10 already seen   top 50 already seen   liked later in the top 10
+  25              70 %                  61 %                  .027  (.073 with them out)
+  150             72 %                  60 %                  .028  (.066)
+
+The already seen ones are the most popular (median #38-50; the rest #104), and popularity is the
+best single sign of "already seen" (AUC .72-.74). That is the app's "rated from the card":
+titles rated from Safe Bets' cards have median popularity #146 and age 14 years, none a finish
+date. Neither the benchmark nor the training ever meets such a title.
+
+(c) The reference profile's future is honest: of its newest 60 ratings 77 % carry a finish
+date, none was logged in bulk, spread over 17 months; median popularity #448, 70 % of the titles
+three or more years old. Its vetoes of earlier levers stand.
+
+(d) This season's titles. A third of the liked titles a tab can reach are at most a year old;
+those that began airing in the 120 days before the cutoff are what the This Season tab lists,
+which the benchmark does not build. A fifth to a third of Safe Bets' top-10 hits are such titles
+(hit10 .083, beyond them .064 on whole lists; section 5). An order
+learned at the cutoff itself (two folds of the held-out users, about 430 training queries) beats
+the shipped ranker on plain recall (+.049 at 150 entries) only there: this season's liked titles
++.21, the rest of the last two years -.03, the older -.016, and beyond this season the shipped
+ranker has more hits (hit10 +.005 to +.007, recall@50 +.018 to +.026). Age is counted in years,
+and at a cutoff in April "age 0" is this season: what training at one cutoff learns from it is
+the calendar. bench.py now also reports hit10p / r50p, hits and recall beyond this season
+(described), so such a move reads as what it is.
+
+
+== 3. Further inputs and labels, screened ==========================================================
+
+Each with a hypothesis, the cheapest probe first. AUC for "liked later" within a shortlist, by
+the candidate's age (25 / 150 entries):
+
+  signal                          this season   rest of 0-1y   2-4y        5y+
+  learned order                   .65 / .64     .74 / .75      .80 / .82   .82 / .83
+  relevance (co-occurrence+EASE)  .53 / .45     .56 / .67      .58 / .71   .64 / .74
+  trend (sample, last half year)  .58 / .39     .72 / .69      .78 / .77   .80 / .80
+  tags: closest three favourites  .61-.63 for 0-1y             .55 / .63   .63 / .65
+  taste vector (tag_cos)          .52-.57 for 0-1y             .50 / .55   .54 / .58
+  franchise known, studio, staff  .49-.57 everywhere
+  Plan to Watch, last half year   .74-.76 for 0-1y             .74 / .73   .68 / .68
+  next-watch model                .58 / .55     .56 / .61      .68 / .63   .67 / .61
+
+3.1 Content for new titles. Hypothesis: for titles at most a year old the co-occurrence signals
+know nothing (no list held them when the population model was fitted), so the title's content
+against the user's taste is what is left, and the ranker does not see it. First half confirmed
+(AUC .45-.56). Second half not: tag similarity to the user's favourites reaches .61-.63, the
+franchise, studio and staff nothing. As further ranker inputs (two folds on the held-out
+queries): hit10 -.010* / -.007* (free / age-matched, 150 entries). Not taken.
+
+3.2 Plan to Watch counts (the fit users' entries still planned, before the cutoff and in the
+half year before it). Strong alone for new titles (.74-.76), but as ranker inputs hit10 +.002 /
++.000 (150 entries), recall of the last two years' titles +.04 (within noise), nothing
+age-matched. Not taken on this evidence; re-read with the full training set in section 4.
+
+3.3 Plan to Watch as a label. Hypothesis: titles a user puts on Plan to Watch after the cutoff
+(4.4 / 9.3 per user at 25 / 150 entries, against 3.1-4.7 liked) are the finds the app's "queued"
+stands for; graded between "not rated" and "liked" they give the order more to learn from.
+Result (gain .75 / 1.25 / 2, two folds): hit10 -.001 to +.004, the planned titles' recall@50
++.002 to +.010 (noise), the older liked titles -.013 to -.031*, top 20 newer (+.02 to +.09).
+The order learns "new" from them. Not taken. bench.py reports q50 (described).
+
+3.4 A next-watch model (exp_next.py): EASE's closed form with a time split - the fit users'
+lists at three moments before the cutoff against what they began in the half year after each
+(23,898 lists, 6,000 source titles, a constant column for what everyone is starting).
+Hypothesis: asks the tab's own question, so it beats co-occurrence as a sign of "begun".
+Result: AUC .61-.65 for begun (relevance .63-.72, the learned order .78-.81); added to the
+served order hit10 -.000 / -.006* / -.015* at weights .25 / .5 / 1 (150 entries). Rejected.
+
+3.5 A term for "known already": g standard deviations of the key off per log10 step a title two
+or more years old sits inside the 300 most popular. hit10u / r50u: hits and recall on the liked
+titles outside those 300.
+
+  g      entries   hit10     hit10u    r50       r50u      r50old    top-20 median
+  .3     25        +.001     +.003*    +.001     +.007*    +.000     #323 -> #377
+  .3     150       +.003*    +.003*    -.003     +.006*    -.009*    #445 -> #501
+  .3     400       -.001     +.004*    +.002     +.009*    +.001     -
+  1      150       +.002     +.010*    -.006     +.023*    -.026*    #445 -> #624
+  2      150       -.004     +.013*    -.023*    +.040*    -.061*    #445 -> #731
+
+In the base arm's age mix (what the age balance would leave of it) g = .3 moves nothing (hit10
++.000, recall -.002, top-20 median +10 to +15 places); from g = .6 the older liked titles go
+(-.010* to -.072*). On the sampled users the old, popular slots earn their place: at 150
+entries the 27 % of top-10 slots that are ten or more years old and among the 200 most popular
+are liked later as often as the rest (.076 against .066), 4.6 % of them are logged in bulk
+later. A stronger term trades finds everyone could name for finds they could not; the gate
+counts the first kind. Whether Safe Bets should make that trade is the owner's call (section 7).
+
+3.6 Recaps and retellings through MAL's "alternative version": 0.6 % of top-10 and 1.1 % of
+top-60 slots are films, OVAs or specials MAL lists as another version of a title, and most are
+the original (Akira 260 times in 1,400 lists, Ghost in the Shell, Sword of the Stranger); real
+retellings of a story not started (Gintama's first film, Gurren Lagann's, Berserk's) about
+0.1 % of slots. The rule for a started story (surfaces.RETOLD_SQL, 2026-11-06) covers the case
+that mattered. Nothing to do.
+
+
+== 4. The ranker itself, on its own training set ===================================================
+
+Safe Bets' ranker refitted in the sandbox on half of the stacker users (1,840 queries; every
+arm on the same ones), as ltr.train_tabs forms the queries (each user's own split, two of five
+budgets). The fit on the shipped inputs and labels ("base") reads as the benchmark's cached
+ranker does (hit10 +.001 / -.001 / +.002, nothing beyond noise but this season's titles,
+which it finds .02 more of): the sandbox reproduces the ranker. What the learned order is worth
+over the hand key: hit10 +.028 / +.016 / +.016, recall@50 +.11 / +.06 / +.07 at 25 / 150 / 400.
+
+Hypothesis for each arm: it gives the order something it lacks, so hit10 or recall rise beyond
+this season's titles. Paired against base, 600 users per group; hit10 | recall@50 | recall of
+the liked titles two or more years old:
+
+  arm                                    25 entries              150 entries             400 entries
+  + how well the personal model knows    +.001 | +.003 | +.005   +.001 | +.002 | +.001   +.001 | +.005 | +.006
+    the user (CV correlation, penalty)
+  + popularity and trend at the cutoff   -.002 | +.010*| +.017*  +.000 | +.007 | +.005   +.002 | +.008*| +.005
+  + age in days                          +.002 | +.008*| +.008   +.002 | +.008*| +.000   +.002 | +.006 | +.004
+  + content (tags, source, staff)        -.001 | -.001 | -.004   -.000 | +.004 | +.006   +.001 | +.008*| +.010
+  + Plan to Watch counts                 -.001 | +.008*| -.002   +.000 | +.005 | -.005   -.000 | +.003 | -.000
+  + place in lists, list activity        +.002 | +.009 | +.003   +.001 | +.007 | +.001   +.000 | +.010*| +.003
+  bulk-logged ratings no label           +.003*| +.007 | +.007   +.001 | +.005 | +.007   +.001 | +.002 | +.001
+  aired titles only                      -.001 | +.003 | +.002   +.000 | +.001 | +.001   +.001 | +.001 | -.001
+  up to 2,000 trees (NDCG@50)            +.001 | +.000 | +.003   +.002*| +.000 | +.003   +.002*| +.004 | +.005
+  31 leaves                              +.002 | +.001 | -.001   +.002 | +.005 | +.006   +.002 | +.005 | +.004
+  7 leaves                               +.000 | -.007 | -.011*  -.001 | +.005 | -.004   -.000 | +.003 | +.002
+  truncation 10 (shipped 60)             +.000 | -.003 | -.004   +.000 | +.016*| -.003   +.001 | +.011*| +.010
+  truncation 200                         +.001 | +.006 | +.007   -.001 | -.005 | +.001   +.001 | +.000 | +.003
+  without MAL's mean                     -.008*| -.033*| -.019   -.003 | -.011 | +.004   -.002 | -.013*| +.009
+  half the training users (of this half) -.001 | -.003 | -.010   +.001 | +.003 | -.008   +.001 | +.005*| +.006
+  liked-once-watched model, weight .5    -.001 | -.002 | -.000   -.005*| -.004 | -.017*  -.001 | -.008 | -.013
+
+In the base arm's age mix no arm moves hit10 by more than .0015 in any group, and the few
+recall changes beyond two standard errors (age in days, content at 400 entries) are this
+season's titles. The gains of the time, age-in-days, place and truncation arms sit there too
+(this season's liked titles +.01 to +.06).
+
+Read: the order is at what its inputs allow. No further input, no cleaner label, no other
+capacity and not twice the training users (the curve is flat from a quarter of them) finds
+more. A second model for "liked once watched" (binary, on the rated candidates, with the skill
+inputs) repeats section 1's trade. Without MAL's mean only this season's and the newest titles
+lose (their recall -.05 to -.08; the older titles' is unchanged): for a title airing at the
+cutoff the benchmark's MAL mean is the snapshot's, half a year later, which production does not
+have - one more reason to read the tabs beyond this season (hit10p / r50p). Nothing taken.
+
+
+== 5. Whole lists ===================================================================================
+
+Hypothesis: the sampled groups are not what production serves (section 2), so a whole list is
+found for better than a random 400 of its entries, and a ranker that never trained on a whole
+list (budgets 10 to 400) leaves something there.
+
+400 held-out users on their whole list before the cutoff (80 to 29,770 entries, quartiles 442 /
+741 / 1,294; median 459 ratings), served Safe Bets, recall among the candidates:
+
+  entries        users   hit10    hit10p   recall@50   like50   learned order over the hand key (hit10)
+  80-536         134     .066     .058     .434        .719     +.013*
+  537-1,028      133     .074     .053     .511        .691     +.020*
+  1,029+         133     .109     .081     .492        .761     +.021*
+  all            400     .083     .064     .480        .725     +.018*
+
+The same 313 users shown a random 400 of their entries and their whole list (median 877):
+
+  metric    random 400   whole    change
+  hit10     .0834        .0898    +.0064 +- .0063
+  hit10p    .0617        .0665    +.0048 +- .0056
+  hit10u    .0479        .0540    +.0061 +- .0051   (liked titles outside the 300 best known)
+  r50       .485         .492     +.006  +- .019
+  like50    .704         .710     +.006  +- .020
+
+Read: the whole list buys the top 10 a little (+8 %), recall nothing; the sampled 400 group is
+a fair stand-in for a long list, the 25 and 150 groups are not (section 2a). The shipped ranker
+carries over to whole lists: its gain over the hand key there is what it is at 400 entries.
+The same probes repeat on whole lists: the prediction added at .15 / .3: hit10 -.003* / -.004*,
+like50 +.013* / +.023*; "known already" at g = .3: hit10 -.001, hit10u +.002*, the liked
+titles outside the 300 best known +.011* in recall, the older ones -.001; at g = 1 the older
+ones -.041*.
+
+Training on whole lists. Hypothesis: with whole-list queries beside the sampled ones (one per
+stacker user, 2,238 more; the sandbox's "base" here is the fit on both kinds, half of the users)
+the order finds more on whole lists, by .005 hit10 or more. Read twice, on each half of the
+training users; the change from the shipped regime (sampled queries only) to both kinds:
+
+                       whole lists (400 users)                        sampled 25 / 150 / 400 (600 each)
+  half      hit10     hit10 age-matched   recall@50   hit10u          hit10                recall@50
+  first     +.0030*   +.0012              +.005       +.0023*         +.001 / +.001 / +.002   +.007* / -.003 / +.001
+  second    +.0012    +.0010              +.007       +.0030*         -
+
+A ranker trained on whole lists alone is no better on whole lists (hit10 -.002 / -.000 against
+both kinds) and loses the short ones (25 entries: hit10 -.022*, recall@50 -.074*; 150: -.005*,
+-.018*).
+
+Read: the sign holds on both halves, the size does not reach the hypothesis: +.001 to +.003 on
+a hit10 of .083 (1 to 4 %), +.001 in the base age mix, each within two standard errors of the
+400 users; nothing lost on the sampled groups. The benchmark's 300 whole-list users could not
+decide a change of that size (paired standard error about .003), so a run would end "not
+decided" and a retraining of every order in production (a third more queries) would rest on the
+sandbox alone. Not taken. If the orders are retrained for another reason, adding the whole-list
+queries is the one training change of this round that costs nothing where it was read.
+
+
+== 6. Benchmark runs (server lab, --asof 182 --freeze --whole 300) =================================
+
+w0: the branch as it stands with the whole-list group. Every earlier metric equals bt0_T's
+(nothing decided, "same"); w0 is the new baseline.json. Whole lists (300 users): Safe Bets
+hit10 .078 (beyond this season .060), recall@50 .191, older titles .218, like50 .709, bad10
+.008; the tabs together .287; top-10 median popularity #412.
+
+"Known already" (known_penalty, times the ranking share; hypothesis: at a mild setting Safe
+Bets finds as much and more of it outside the best known titles; expected from the sandbox:
+gate neutral, the older liked titles lose from about .3). Against w0, change +- 2 se:
+
+                    known_penalty 0.15 (k15)                 known_penalty 0.3 (k30)
+  metric            150      400      whole    reference     150      400      whole    reference
+  hit10             +.001    -.001    -.001    -.013         +.004    -.001    -.003    -.025
+  hit10p            -.000    -.004?   -.001    -.013         +.002    -.004    -.004?   -.038 (0 / 3 splits)
+  r50               -.000    -.002    +.003    -.006         +.000    -.002    -.000    -.007
+  r50old            -.002    -.004    +.001    -.006         -.002    -.007?   -.005    -.007
+  r50new            +.000    +.005    +.005?   -             +.001    +.008    +.008?   -
+  any_r50old        -.003    -.005?   -.000    -.006         -.003    -.007?   -.002    -.007
+  like50            -.003    +.004    +.002    -.017         -.009    +.005    +.001    -.007
+  planned later q50 -.000    +.002    +.001    -             +.001    +.003    +.006?   -
+  top-10 median     #342>396 #502>544 #412>479 #79>91        >#432    >#583    >#521    >#158
+
+(25 entries: unchanged, the ranking share is too small there. "?": beyond two standard errors,
+described metrics, not the gate's.) Both PASS with nothing decided: no gain the gate counts.
+What moves is the kind of title: less popular, newer (the newer liked titles up, the older and
+those beyond this season down at .3), and the reference profile loses in its top 10 at both
+settings. By the rule of this round - a move between seasons is no gain - not taken; the option
+stays in the code, off.
+
+as: the learned orders trained as served (ranker_train_as_served; last measured 2026-10-24 on
+per-user splits with snapshot popularity and a backlog future, so that verdict was in doubt).
+Hypothesis: Discover's order, trained without Safe Bets' learned top, orders the rest better
+(disc_r50 / any_r50 up, the older titles not down); expected: nothing, the order is at what
+its inputs allow. Run 2026-11-13 00:13-02:27 UTC (the three orders retrained), against w0:
+
+  metric          25       150      400      whole    reference
+  hit10           -.002    -.001    +.001    -.001    -.025 (0 / 2 splits)
+  r50             +.000    -.002    +.001    +.005?   -.003
+  disc_r50        +.002    +.004    -.006    -.010?   +.000
+  disc_ips50      +.002    -.001    -.007?   -.003    -.008
+  gems_r50        +.001    +.002    -.005?   -.003    -
+  any_r50         +.002    +.007    -.003    -.012?   -.002
+  like50          -.007    -.009    +.009?   +.006    +.005
+
+PASS, nothing decided, nothing better. Where it matters - long and whole lists - Safe Bets
+takes a little from Discover and the tabs together find less (any_r50 -.012 on whole lists,
+the newer titles -.015), Hidden Gems a little worse at 400 entries. The verdict of 2026-10-24
+holds on the honest benchmark. Not taken; ranker_train_as_served stays off.
+
+
+== 7. What it comes to, and the owner's decision ====================================================
+
+- The systemic cause: the learned orders answer "what will this user begin", from what the
+  sample is watching, MAL's score, age and co-occurrence; the personal model answers "will they
+  like it once watched". Both do their job; the benchmark's finding metrics count the first.
+  No input, label, capacity or training regime tried here moves the order beyond noise.
+- Nothing of this round changes what is served. Taken: the measurement (whole lists, beyond
+  this season, planned later; the sandbox) and the new baseline.
+- The owner's call: whether Safe Bets should stand for "would watch anyway" (as now, and as the
+  benchmark rewards) or for "does not know yet". The benchmark cannot see a title the user has
+  seen and not logged, which is what the cards' "rated" and "Not for me" on famous titles say.
+  known_penalty 0.15 is the mild setting: no decided loss, lists about 60 places less popular,
+  the reference profile's top 10 a little worse (-.013, within noise). It needs no retraining
+  and no fingerprint change (compose env KNOWN_PENALTY, make dev-up, rebuild the accounts), and
+  the in-app reactions (learn_weights, none yet since 2026-11-09) would be its judge.

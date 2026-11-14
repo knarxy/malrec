@@ -363,6 +363,8 @@ function WhyPanel({ user, mal_id, surface, rank }: {
     { key: 'novelty', v: r.novelty_bonus },
     { key: 'memory', v: r.memory_bonus ?? 0 },
     { key: 'popularity', v: r.popularity_bonus ?? 0 },
+    { key: 'passed', v: r.passed_over ?? 0 },
+    { key: 'known', v: r.known_already ?? 0 },
     ...(r.risk_parts
       ? Object.entries(r.risk_parts).map(([k, v]) => ({ key: `risk_${k}`, v }))
       : [{ key: 'risk', v: r.risk_penalty ?? 0 }]),

@@ -9,7 +9,7 @@
 #   2. refit the population model, activated only if the reference profile's (MALREC_USER) temporal
 #      holdout does not get worse (malrec population fit --gate-user)
 #   3. the learned list orders for the active model, if it has none
-#      (malrec ranker train --if-missing, ~25 minutes per tab after a new model)
+#      (malrec ranker train --if-missing, the tabs in one pass, ~1 h after a new model)
 #   4. if it was activated, retrain and rebuild every app user
 #   5. log what in-app feedback says about the ranking weights, the
 #      evaluation report (malrec report) and the baseline comparison

@@ -43,9 +43,11 @@ def stale(user_id: int, before: str | None) -> bool:
     return now != before or (built is not None and now != built)
 
 
-def token_for(user_id: int) -> str | None:
+def token_for(user_id: int, refresh: bool = False) -> str | None:
     """A live MAL access token for this user, if they have signed in within the
-    session lifetime - so private lists sync too. Refreshed when expired."""
+    session lifetime - so private lists sync too. Refreshed when expired, or
+    with `refresh` whatever its expiry says (MAL refused it); a refused
+    refresh ends the session (auth._refresh) and gives None."""
     import datetime as dt
 
     from .auth import _refresh
@@ -59,14 +61,41 @@ def token_for(user_id: int) -> str | None:
     from .tokenbox import open_
     row["access_token"] = open_(row["access_token"])
     row["refresh_token"] = open_(row["refresh_token"])
-    if row["expires_at"] < dt.datetime.now(dt.UTC) + dt.timedelta(minutes=2):
+    if refresh or row["expires_at"] < dt.datetime.now(dt.UTC) + dt.timedelta(minutes=2):
         row = _refresh(row)
     return row["access_token"] if row else None
 
 
+def sync_list(user_id: int, name: str) -> str | None:
+    """Sync one user's list with their stored token (the nightly job, the
+    worker's syncs); a note when MAL refused it. MAL answers 401 to a token
+    that has not expired once
+    the user took the app's access back or changed their password (first
+    seen 2026-11-14): the token is refreshed once, and if MAL refuses that
+    too the session is gone and the list is read as public. A private list
+    then fails with what to do about it."""
+    from .clients.mal import MalApiError
+    from .ingest.jobs import sync_user_list
+    token = token_for(user_id)
+    try:
+        sync_user_list(name, enrich=True, token=token)
+        return None
+    except MalApiError as e:
+        if token is None or e.status != 401:
+            raise
+    token = token_for(user_id, refresh=True)
+    note = "MAL refused the token: " + ("refreshed" if token else "read as public")
+    log.warning("list sync of %s: %s", name, note)
+    try:
+        sync_user_list(name, enrich=True, token=token)
+    except Exception as e:
+        raise RuntimeError(f"{note}, then {type(e).__name__}: {e}"
+                           + ("" if token else " - the user must sign in again")) from e
+    return note
+
+
 def sync_all_users() -> list[dict]:
     from .db import query
-    from .ingest.jobs import sync_user_list
     from .model import invalidate_scorer
     from .surfaces import build_all
     out = []
@@ -76,7 +105,7 @@ def sync_all_users() -> list[dict]:
         uid, name = u["id"], u["mal_username"]
         before = fingerprint(uid)
         try:
-            sync_user_list(name, enrich=True, token=token_for(uid))
+            note = sync_list(uid, name)
         except Exception as e:  # noqa: BLE001 - one private/renamed list must not stop the rest
             log.warning("nightly sync of %s failed: %s", name, e)
             out.append({"user": name, "error": f"{type(e).__name__}: {e}"[:200]})
@@ -91,5 +120,5 @@ def sync_all_users() -> list[dict]:
                 out.append({"user": name, "changed": True,
                             "error": f"{type(e).__name__}: {e}"[:200]})
                 continue
-        out.append({"user": name, "changed": changed})
+        out.append({"user": name, "changed": changed, **({"note": note} if note else {})})
     return out

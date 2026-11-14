@@ -81,11 +81,38 @@ services:
       # Safe Bets' learned order, this share of it (on dev; recsys/ltr.py,
       # needs `malrec ranker train` for the active population model)
       ORDER_RANKER_WEIGHT: ${ORDER_RANKER_WEIGHT:-0.5}
+      # all of it below 40 ratings: short lists find more with it (25 entries:
+      # recall@50 +.014, the three tabs together +.011); from 150 on the whole
+      # share only takes Discover's new titles (bench.py --asof 182, 2026-11-08)
+      ORDER_RANKER_SHORT: ${ORDER_RANKER_SHORT:-40}
+      # Safe Bets' learned order also sees the population model's parts apart
+      # (config.ranker_signal_features): the reference profile's recall@50
+      # .423 -> .484, the sampled users' +.010 at 150 entries (from Discover,
+      # the three tabs together unchanged) (bench.py --asof 182, sigsb_T,
+      # 2026-11-08); every tab's cost Hidden Gems' top 10
+      RANKER_SIGNAL_FEATURES: ${RANKER_SIGNAL_FEATURES:-safe_bets}
       # Discover's and Hidden Gems' own learned orders (exp_blend.py,
       # 2026-10-11); Discover's at 0.75 since its ranker learns on age-balanced
       # labels (config.ranker_age_balance, 2026-10-25)
       DISCOVER_RANKER_WEIGHT: ${DISCOVER_RANKER_WEIGHT:-0.75}
-      GEMS_RANKER_WEIGHT: ${GEMS_RANKER_WEIGHT:-0.5}
+      # Hidden Gems' alone, without the hand key: its top 10 finds about twice
+      # the liked titles, and its pool is its own, so no other tab moves
+      # (experiments/bench.py --asof 182, G1_T, 2026-11-08)
+      GEMS_RANKER_WEIGHT: ${GEMS_RANKER_WEIGHT:-1}
+      # one discovery tab: every 3rd slot of Discover from Hidden Gems' own
+      # list, which is then no tab of its own (at 400 entries Discover's
+      # recall@50 .051 -> .077; one order over both pools found hardly more
+      # than Discover alone; bench.py, 2026-11-08)
+      DISCOVER_GEMS_EVERY: ${DISCOVER_GEMS_EVERY:-3}
+      # Up Next in its learned order (recsys/next_order.py, trained by
+      # `malrec ranker train`; the fresh rule until it is): of the
+      # continuations users began next, its first 5 hold 65-66 % - 40 % in
+      # the order served before 2026-11-08, 53 % "fresh" - the liked ones
+      # +.05 to +.07 over "fresh", the reference profile as before (bench.py,
+      # unk_T). Side Stories: the prediction plus a point for a title that
+      # just began airing, fading over a year (un2_T)
+      NEXT_UP_ORDER: ${NEXT_UP_ORDER:-learned}
+      SIDE_STORIES_ORDER: ${SIDE_STORIES_ORDER:-fresh}
       # the three tabs follow the user's own age mix (how old titles were when
       # they watched them), ordered within blocks of 20 (exp_blend.py,
       # 2026-10-13: against recency bias, recall@50 unchanged or better)
@@ -103,6 +130,12 @@ services:
       ACCLAIM_PENALTY: ${ACCLAIM_PENALTY:-0.6}
       ACCLAIM_EVIDENCE_E0: ${ACCLAIM_EVIDENCE_E0:-0.1}
       CHOSEN_BLEND_MIN: ${CHOSEN_BLEND_MIN:-300}
+      # in-app reactions count for `malrec learn-weights`, and the report's
+      # before/after compares, from this day on: the day after the learned
+      # orders and the rebuilt lists went live (2026-11-08). The 214 reactions
+      # before it gave no exchange rate - one account 83 of them, five with
+      # both kinds
+      LEARNING_SINCE: ${LEARNING_SINCE:-2026-11-09}
       MALREC_MIGRATIONS: /app/db/migrations
     # job logs, read-only, for the admin panel's status page
     volumes:

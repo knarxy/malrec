@@ -131,6 +131,41 @@ def test_up_next_anchors_a_sequel_on_one_prequel(tiny_franchise):
     assert [(r["mal_id"], r["after_id"], r["after_score"]) for r in rows] == [(s2, s1, 9)]
 
 
+def test_a_sequel_and_a_film_retelling_are_known_stories(tiny_franchise):
+    """Safe Bets, Discover and Hidden Gems leave both out: the sequel is Up
+    Next's, the retelling repeats what the user saw (2026-11-06)."""
+    from malrec.db import execute
+    from malrec.ingest.store import upsert_relations
+    from malrec.surfaces import _sequels, known_story_ids
+    uid, s1, _, _, s2 = tiny_franchise
+    retold = 999_999_105
+    upsert_anime([{"mal_id": retold, "title": "t-retold", "media_type": "movie",
+                   "status": "finished_airing"}])
+    upsert_relations([(retold, s1, "alternative_version", "mal")])
+    _sequels["ids"] = frozenset()                       # the day's cache, rebuilt
+    try:
+        known = known_story_ids(uid)
+        assert s2 in known and retold in known
+        # season 1's only prequel is the OVA, a side format: an entry point
+        assert s1 not in known
+    finally:
+        execute("DELETE FROM relation WHERE src = %s OR dst = %s", (retold, retold))
+        execute("DELETE FROM anime WHERE mal_id = %s", (retold,))
+        _sequels["ids"] = frozenset()
+
+
+def test_up_next_continues_a_title_finished_without_a_score(tiny_franchise):
+    """The discovery tabs leave every sequel to Up Next, so a show finished
+    unscored must lead there too."""
+    from malrec.db import execute
+    from malrec.surfaces import NEXT_UP_SQL
+    uid, _, _, _, s2 = tiny_franchise
+    execute("UPDATE list_entry SET score = 0 WHERE user_id = %s", (uid,))
+    rows = query(NEXT_UP_SQL, {"uid": uid, "min_score": 6, "formats": ["main"],
+                               "rels": ["sequel"]})
+    assert [r["mal_id"] for r in rows] == [s2]
+
+
 def test_a_new_account_takes_its_list_out_of_the_sample(db):
     """Its own ratings must not train the model it is judged on (audit P1-3)."""
     from malrec.db import execute

@@ -15,6 +15,7 @@ population) and used only while that model is active.
 """
 from __future__ import annotations
 
+import datetime as dt
 import io
 import logging
 import math
@@ -26,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from ..config import settings
+from .backlog import backlog
 from .hybrid import Example, fit_user, recency_weight, split_user, unit_hash, user_rng
 from .series import weights as series_weights
 
@@ -42,8 +44,16 @@ BASE_FEATURES = ("shown", "rel_z", "pop_prior", "risk_long", "risk_disagree",
                  "log_pop_rank", "year", "episodes", "novelty")
 # what the user's own list says about long series (user_taste): with the
 # title's length the ranker can learn who likes them, instead of one penalty
-# for everyone
-TASTE_FEATURES = ("user_long_share", "user_long_lift", "user_long_drop")
+# for everyone. The same for acclaim and popularity, the orders' strongest
+# inputs (MAL score had 30 % of Safe Bets' gain, 2026-11-01): how closely the
+# user's ratings follow MAL's score (-0.22 to 0.82 across the app's accounts)
+# and how mainstream their list is (its median title from #146 to #4,312 by
+# popularity) - so a list that does not follow the consensus is not ordered
+# as if it did.
+TASTE_FEATURES = ("user_long_share", "user_long_lift", "user_long_drop",
+                  "user_consensus", "user_mainstream")
+CONSENSUS_PRIOR = (0.55, 20.0)   # the sample's median correlation, pseudo-ratings
+MAINSTREAM_PRIOR = (2.95, 10.0)  # log10 of the sample's median list title (#884), pseudo-titles
 # The same for release age (rank.age_mix): the title's age when the list is
 # built - not its year, which put this season's shows past anything seen in
 # training, so the ranker read "newest" as "best" - and how much of the
@@ -51,6 +61,17 @@ TASTE_FEATURES = ("user_long_share", "user_long_lift", "user_long_drop")
 AGE_FEATURES = ("age", "user_age_share", "user_age_lift")
 FEATURES = (tuple(f for f in BASE_FEATURES if f != "year") + TASTE_FEATURES
             + AGE_FEATURES)
+# The population model's parts apart (config.ranker_signal_features): the
+# order sees the blended prediction (pred_pop) and the mixed relevance
+# (rel_z), not what each part says - the kNN deviation from the user's rated
+# neighbours and how much of their rating history speaks to the title at all,
+# the latent factors', and co-occurrence and EASE each on its own.
+SIGNAL_FEATURES = ("sig_knn", "sig_mf", "sig_evidence", "sig_cooc", "sig_ease")
+# Popularity as it stood at the time (config.ranker_time_features, Activity):
+# the title's share of the sample's watching before the moment, and in the
+# TREND_DAYS before it.
+TIME_FEATURES = ("pop_then", "trend_then")
+TREND_DAYS = 182
 LONG_PRIOR = 3.0      # pseudo-titles pulling a thin record toward "no opinion"
 TRAIN_BUDGETS = (10, 25, 60, 150, 400)    # list sizes a training user is cut to
 SHORTLIST = 600                            # the key's top this many are reordered
@@ -61,6 +82,7 @@ LGBM: dict[str, Any] = {
     "min_child_samples": 100, "subsample": 0.8, "subsample_freq": 1, "colsample_bytree": 0.8,
     "reg_lambda": 5.0, "label_gain": [0, 1, 3], "lambdarank_truncation_level": 60,
     "verbose": -1}
+LONG_FIT_TREES, LONG_FIT_PATIENCE = 2000, 100       # config.ranker_long_fit
 # Popularity-corrected labels (order_ranker_ips > 0): a liked title counts
 # (propensity / median) ** -ips, clipped to IPS_CLIP, so the ranker learns
 # what is liked more than what is watched. Gains are carried as integer labels
@@ -95,14 +117,22 @@ FINGERPRINT_SETTINGS = (
     "not_interested_weight", "not_interested_foldin", "relevance_weight",
     "relevance_weight_personal", "safe_bets_key_risk", "order_ranker_ips",
     "series_weight_power", "blend_lam_min", "blend_holdout", "blend_criterion",
-    "disagreement_scale", "ranker_age_balance", "safe_bets_age_balance", "gems_age_balance")
+    "disagreement_scale", "ranker_age_balance", "safe_bets_age_balance", "gems_age_balance",
+    "discover_ranker_ips", "ranker_dislike_gain", "ranker_signal_features",
+    "ranker_aired_only", "ranker_time_features", "ranker_train_window_days",
+    "ranker_train_windows", "ranker_long_fit", "ranker_skip_backlog")
 # Settings added after rankers were stored, with the value that leaves the
 # key as it was: at that value they stay out of the fingerprint, so adding one
 # does not retire every stored ranker.
 FINGERPRINT_NEUTRAL = {"series_weight_power": 0.0, "blend_lam_min": 0.0,
                        "blend_holdout": "newest", "blend_criterion": "mse",
                        "disagreement_scale": "raw", "ranker_age_balance": 0.0,
-                       "safe_bets_age_balance": 0.0, "gems_age_balance": -1.0}
+                       "safe_bets_age_balance": 0.0, "gems_age_balance": -1.0,
+                       "discover_ranker_ips": -1.0, "ranker_dislike_gain": 0.0,
+                       "ranker_signal_features": "", "ranker_aired_only": False,
+                       "ranker_time_features": False, "ranker_train_window_days": 0,
+                       "ranker_train_windows": 1, "ranker_long_fit": False,
+                       "ranker_skip_backlog": 0}
 
 
 def fingerprint() -> str:
@@ -112,6 +142,109 @@ def fingerprint() -> str:
     d = {k: getattr(cfg, k) for k in FINGERPRINT_SETTINGS
          if k not in FINGERPRINT_NEUTRAL or getattr(cfg, k) != FINGERPRINT_NEUTRAL[k]}
     return hashlib.sha256(json.dumps(d, sort_keys=True, default=str).encode()).hexdigest()[:12]
+
+
+def signal_tabs() -> frozenset[str]:
+    """The tabs whose learned orders see SIGNAL_FEATURES
+    (config.ranker_signal_features: tabs, comma-separated, or "all")."""
+    v = settings().ranker_signal_features.strip()
+    tabs = set(SURFACES) if v == "all" else {t.strip() for t in v.split(",") if t.strip()}
+    if unknown := tabs - set(SURFACES):
+        raise ValueError(f"ranker_signal_features: no tab {sorted(unknown)}")
+    return frozenset(tabs)
+
+
+def feature_names(surface: str) -> tuple[str, ...]:
+    """What `surface`'s ranker trains on now: FEATURES, with SIGNAL_FEATURES
+    (signal_tabs) and TIME_FEATURES when switched on. A stored ranker is read
+    with its own list."""
+    return (FEATURES + (SIGNAL_FEATURES if surface in signal_tabs() else ())
+            + (TIME_FEATURES if settings().ranker_time_features else ()))
+
+
+class Activity:
+    """When the population sample watched each title - its entries not
+    merely planned, at their finish or update time: a title's share of the
+    sample's watching before a moment and in the TREND_DAYS before it
+    (TIME_FEATURES). MAL's member count and score are today's: in training
+    they tell which of a cutoff's recent shows became hits."""
+
+    def __init__(self, mal_ids, times):
+        m = np.asarray(mal_ids, dtype=np.int64)
+        t = np.asarray(times, dtype=np.float64)
+        order = np.lexsort((t, m))
+        self._t = t[order]
+        uniq, start, count = np.unique(m[order], return_index=True, return_counts=True)
+        self._span = {int(x): (int(a), int(a + c)) for x, a, c in zip(uniq, start, count)}
+        self._all = np.sort(t)
+
+    def features(self, ids: list[int], at: float) -> dict[str, np.ndarray]:
+        """TIME_FEATURES for `ids` at `at` (epoch seconds)."""
+        lo = at - TREND_DAYS * 86400.0
+        n_all = float(np.searchsorted(self._all, at))
+        n_win = n_all - float(np.searchsorted(self._all, lo))
+        before, recent = np.zeros(len(ids)), np.zeros(len(ids))
+        for j, m in enumerate(ids):
+            a, b = self._span.get(int(m), (0, 0))
+            if b > a:
+                seg = self._t[a:b]
+                k = int(np.searchsorted(seg, at))
+                before[j], recent[j] = k, k - int(np.searchsorted(seg, lo))
+        return {"pop_then": np.log10((before + 0.5) / (n_all + 1.0)),
+                "trend_then": np.log10((recent + 0.5) / (n_win + 1.0))}
+
+
+class ActivityNow:
+    """Activity at one moment from per-title counts - what serving needs, as
+    lists are built now: the same TIME_FEATURES as Activity.features(ids, at)
+    without holding every entry of the sample."""
+
+    def __init__(self, counts: dict[int, tuple[int, int]]):
+        self._counts = counts
+        self._n_all = float(sum(b for b, _ in counts.values()))
+        self._n_win = float(sum(r for _, r in counts.values()))
+
+    def features(self, ids: list[int], at: float | None = None) -> dict[str, np.ndarray]:
+        c = np.array([self._counts.get(int(m), (0, 0)) for m in ids], dtype=float).reshape(-1, 2)
+        return {"pop_then": np.log10((c[:, 0] + 0.5) / (self._n_all + 1.0)),
+                "trend_then": np.log10((c[:, 1] + 0.5) / (self._n_win + 1.0))}
+
+
+ACTIVITY_SQL = """SELECT mal_id, extract(epoch FROM coalesce(finished_at::timestamptz,
+                                                         updated_at))::float8
+                    FROM cf_rating WHERE status <> 'plan_to_watch' AND updated_at IS NOT NULL"""
+# per title: entries before the moment, and in the TREND_DAYS before it
+ACTIVITY_NOW_SQL = f"""SELECT mal_id, count(*) FILTER (WHERE t < %(at)s) AS before,
+                              count(*) FILTER (WHERE t >= %(lo)s AND t < %(at)s) AS recent
+                         FROM ({ACTIVITY_SQL}) AS e(mal_id, t) GROUP BY mal_id"""
+ACTIVITY_TTL = 6 * 3600.0
+_activity: dict[str, Any] = {"value": None, "at": 0.0}
+
+
+def sample_activity() -> Activity:
+    """Activity of the population sample's lists (cf_rating), for training:
+    each user's cutoff needs its own moment. Some 11 million entries: packed
+    arrays, not lists of Python numbers."""
+    from array import array
+
+    from ..db import stream
+    ms, ts = array("q"), array("d")
+    for m, t in stream(ACTIVITY_SQL):
+        ms.append(m)
+        ts.append(t)
+    return Activity(np.frombuffer(ms, dtype=np.int64), np.frombuffer(ts, dtype=np.float64))
+
+
+def activity_now() -> ActivityNow:
+    """The sample's activity as it stands, for serving: one aggregate query,
+    kept ACTIVITY_TTL."""
+    from ..db import query
+    if _activity["value"] is None or time.time() - _activity["at"] > ACTIVITY_TTL:
+        at = time.time()
+        rows = query(ACTIVITY_NOW_SQL, {"at": at, "lo": at - TREND_DAYS * 86400.0})
+        counts = {int(r["mal_id"]): (int(r["before"]), int(r["recent"])) for r in rows}
+        _activity.update(value=ActivityNow(counts), at=at)
+    return _activity["value"]
 
 
 def surface_key(surface: str) -> dict:
@@ -161,6 +294,8 @@ class RankContext:
     weight: float                  # share of the learned order in the key
     taste: dict[str, float] = field(default_factory=dict)   # user_taste()
     ages: AgeTaste | None = None                             # age_taste()
+    activity: Activity | ActivityNow | None = None           # for TIME_FEATURES
+    at: float | None = None                                  # their moment (epoch seconds)
 
 
 @dataclass
@@ -186,7 +321,8 @@ def user_taste(entries: list[dict], store: ItemStore) -> dict[str, float]:
     from .scorer import is_long_series
     started = [e for e in entries if e["status"] != "plan_to_watch"]
     if not started:
-        return dict.fromkeys(TASTE_FEATURES, 0.0)
+        return dict.fromkeys(TASTE_FEATURES, 0.0) | {"user_consensus": CONSENSUS_PRIOR[0],
+                                                     "user_mainstream": MAINSTREAM_PRIOR[0]}
     long_ = [e for e in started if is_long_series(store.rows.get(e["mal_id"]) or {})]
     scores = [float(e["score"]) for e in started if e["score"] > 0]
     mean = float(np.mean(scores)) if scores else 0.0
@@ -195,7 +331,28 @@ def user_taste(entries: list[dict], store: ItemStore) -> dict[str, float]:
     return {"user_long_share": len(long_) / len(started),
             "user_long_lift": lift / (n_rated + LONG_PRIOR),
             "user_long_drop": sum(e["status"] == "dropped" for e in long_)
-                              / (len(long_) + LONG_PRIOR)}
+                              / (len(long_) + LONG_PRIOR),
+            **consensus_taste(started, store)}
+
+
+def consensus_taste(started: list[dict], store: ItemStore) -> dict[str, float]:
+    """user_consensus: the correlation of the user's scores with MAL's mean
+    over their rated titles; user_mainstream: the mean log10 popularity rank
+    of the titles they started. Both pulled toward the sample's typical value
+    by CONSENSUS_PRIOR / MAINSTREAM_PRIOR, so a short list says little."""
+    pairs = [(float(e["score"]), m) for e in started if e["score"] > 0
+             and (m := (store.rows.get(e["mal_id"]) or {}).get("mal_mean"))]
+    c0, k = CONSENSUS_PRIOR
+    c = c0
+    if len(pairs) >= 3:
+        a = np.array(pairs, dtype=float)
+        if a[:, 0].std() > 1e-9 and a[:, 1].std() > 1e-9:
+            c = (len(a) * float(np.corrcoef(a[:, 0], a[:, 1])[0, 1]) + k * c0) / (len(a) + k)
+    pops = [math.log10(max(p, 1)) for e in started
+            if (p := (store.rows.get(e["mal_id"]) or {}).get("mal_popularity"))]
+    m0, km = MAINSTREAM_PRIOR
+    return {"user_consensus": c,
+            "user_mainstream": (sum(pops) + km * m0) / (len(pops) + km)}
 
 
 def age_taste(entries: list[dict], store: ItemStore, ref_year: int) -> AgeTaste:
@@ -219,7 +376,9 @@ def age_taste(entries: list[dict], store: ItemStore, ref_year: int) -> AgeTaste:
 
 def features(model, terms, order: list[int], ids: list[int], ctx_familiar, profile,
              n_scored: int, store: ItemStore, taste: dict[str, float] | None = None,
-             names: tuple[str, ...] = FEATURES, ages: AgeTaste | None = None) -> np.ndarray:
+             names: tuple[str, ...] = FEATURES, ages: AgeTaste | None = None,
+             activity: Activity | ActivityNow | None = None,
+             at: float | None = None) -> np.ndarray:
     """The `names` features for the rows at `order` of a pool; `terms` is the
     pool's rank.OrderTerms (before any learned shift).
 
@@ -230,6 +389,9 @@ def features(model, terms, order: list[int], ids: list[int], ctx_familiar, profi
     2026-10-23, P1-1); they are put back on that scale here, so training and
     serving see the same numbers for the same predictions."""
     from ..rank import novelty
+    timed = any(n in TIME_FEATURES for n in names)
+    if timed and (activity is None or at is None):
+        raise ValueError("a ranker with TIME_FEATURES needs the sample's activity and a moment")
     sid = [ids[k] for k in order]
     parts = model.risk_parts(sid, ctx_familiar)
     a = float(model.calibration[0]) if getattr(model, "calibration", None) else 1.0
@@ -241,6 +403,9 @@ def features(model, terms, order: list[int], ids: list[int], ctx_familiar, profi
     st, pe = model.um.predict_parts(sid) if model.um.inner is not None else (
         model.um.predict(sid), np.full(len(sid), np.nan))
     taste = taste or {}
+    sig = _signals(model, sid) if any(n in SIGNAL_FEATURES for n in names) else {}
+    if activity is not None and at is not None and timed:
+        sig |= activity.features(sid, at)
     from ..rank import age_bucket
     X = np.zeros((len(sid), len(names)), dtype=np.float32)
     for j, (k, m) in enumerate(zip(order, sid)):
@@ -267,8 +432,31 @@ def features(model, terms, order: list[int], ids: list[int], ctx_familiar, profi
             col["age"] = age
             col["user_age_share"] = ages.share[b] if b is not None else 0.0
             col["user_age_lift"] = ages.lift[b] if b is not None else 0.0
+        for n, v in sig.items():
+            col[n] = v[j]
         X[j] = [col.get(n, 0.0) for n in names]
     return X
+
+
+def _signals(model, sid: list[int]) -> dict[str, np.ndarray]:
+    """SIGNAL_FEATURES for the titles `sid` from the user's fold-in; the two
+    relevance parts z-scored over them, as their raw scale grows with the list."""
+    fold = model.um.fold
+    s = fold.signals(sid)
+    ease = fold.ease_scores(sid)
+    ok = ease is not None and bool(np.isfinite(ease).any())
+    return {"sig_knn": s["knn"], "sig_mf": s["mf"], "sig_evidence": np.log1p(fold.evidence(sid)),
+            "sig_cooc": _z(s["rel"]),
+            "sig_ease": _z(np.where(np.isnan(ease), np.nanmin(ease), ease)) if ok
+            else np.zeros(len(sid))}
+
+
+def aired_by(start: dt.date | None, season_year: int | None, day: dt.date) -> bool:
+    """Whether a title had begun airing by `day`: by its start date, without
+    one by its season year (an earlier year)."""
+    if start is not None:
+        return start <= day
+    return season_year is not None and season_year < day.year
 
 
 def shortlist(terms) -> list[int]:
@@ -286,7 +474,8 @@ def learned_shift(model, terms, ids: list[int], ctx: RankContext, store: ItemSto
     key = terms.key[order]
     names = tuple(ctx.ranker.meta.get("features") or BASE_FEATURES)
     s = ctx.ranker.predict(features(model, terms, order, ids, ctx.familiar, ctx.profile,
-                                    ctx.n_scored, store, ctx.taste, names, ctx.ages))
+                                    ctx.n_scored, store, ctx.taste, names, ctx.ages,
+                                    ctx.activity, ctx.at))
     w = ctx.weight
     mixed = float(np.mean(key)) + float(np.std(key)) * ((1 - w) * _z(key) + w * _z(s))
     shift[order] = mixed - key
@@ -336,12 +525,28 @@ def genre_mix(listed: dict[int, float], store: ItemStore) -> dict[str, float]:
 
 
 def _labels(sid: list[int], test: dict[int, float], mean: float,
-            ipw: dict[int, float] | None = None) -> np.ndarray:
+            ipw: dict[int, float] | None = None, dislike: float = 0.0,
+            dropped: frozenset[int] | set[int] = frozenset()) -> np.ndarray:
     """0 / 1 (rated at least their mean, 7+) / 2 (mean + 1.5, 9+); with
     `ipw` (title -> inverse-propensity weight) the gain (1 or 3) times the
-    weight, in IPS_STEPS-ths, as an integer label for an identity gain table."""
-    hi, ok = max(mean + 1.5, 9.0), max(mean, 7.0)
+    weight, in IPS_STEPS-ths, as an integer label for an identity gain table.
+
+    With `dislike` > 0 a title the user went on to rate more than a point
+    under their mean, or to drop, ranks below one they never rated: grades
+    0 (disliked) / 1 (no rating, or in between) / 2 / 3, gains 0 / dislike /
+    1 + dislike / 3 + dislike (label_gain; the integer labels in IPS_STEPS-
+    ths with `ipw`). The plain labels count a title watched and hated the
+    same as one never watched, so nothing taught the order to avoid it."""
+    hi, ok, bad = max(mean + 1.5, 9.0), max(mean, 7.0), mean - 1.0
     lv = [2 if test.get(m, 0) >= hi else 1 if test.get(m, 0) >= ok else 0 for m in sid]
+    if dislike > 0:
+        hated = [m in dropped or (m in test and test[m] < bad) for m in sid]
+        if ipw is None:
+            return np.array([0 if h else v + 1 for v, h in zip(lv, hated)], dtype=np.int32)
+        gain = (0.0, 1.0, 3.0)
+        return np.array([0 if h else int(np.clip(round((dislike + gain[v] * ipw.get(m, 1.0))
+                                                       * IPS_STEPS), 1, IPS_MAX_LABEL))
+                         for v, h, m in zip(lv, hated, sid)], dtype=np.int32)
     if ipw is None:
         return np.array(lv, dtype=np.int32)
     gain = (0, 1, 3)
@@ -360,6 +565,15 @@ def age_balance(surface: str) -> float:
     if surface == "hidden_gems" and cfg.gems_age_balance >= 0:
         return cfg.gems_age_balance
     return cfg.ranker_age_balance
+
+
+def ranker_ips(surface: str) -> float:
+    """A tab's popularity correction of its labels: Discover's own
+    discover_ranker_ips unless that is negative, else order_ranker_ips."""
+    cfg = settings()
+    if surface == "discover" and cfg.discover_ranker_ips >= 0:
+        return cfg.discover_ranker_ips
+    return cfg.order_ranker_ips
 
 
 def age_weights(test: dict[int, float], mean: float, ages: AgeTaste | None, store: ItemStore,
@@ -397,15 +611,83 @@ def train(pop: PopulationModel, stacker, store: ItemStore, pool: list[int],
           users: dict[int, list[dict]], seed: int = SEED,
           names: tuple[str, ...] | None = None, surface: str = "safe_bets",
           taken_pool: list[int] | None = None, relations: Relations | None = None,
-          taken_ranker: OrderRanker | None = None) -> OrderRanker:
-    """Fit the ranker. `users` are lists the population model never saw
-    (entries with mal_id, score, status, at); `pool` is the tab's eligible
-    pool. Each user is split in time; their older entries, cut to two of
-    TRAIN_BUDGETS, make the query, the newer ratings the labels.
+          taken_ranker: OrderRanker | None = None,
+          started: dict[int, dt.date] | None = None,
+          activity: Activity | None = None,
+          windows: list[tuple[dt.datetime, dt.datetime]] | None = None) -> OrderRanker:
+    """One tab's ranker (train_tabs): `pool` is its eligible pool, `taken_pool`
+    Safe Bets' for Discover."""
+    return train_tabs(pop, stacker, store, {surface: (pool, taken_pool)}, users, seed, names,
+                      relations, taken_ranker, started, activity, windows)[surface]
 
-    A query is the pool less the user's whole list but the test titles.
-    Discover starts where Safe Bets ends: with `taken_pool` (Safe Bets'
-    pool) the hand-built Safe Bets top LIST_LIMIT leaves each Discover query.
+
+def mix_weight(surface: str, n_scored: int) -> float:
+    """The learned order's share of `surface` for a list of `n_scored`
+    ratings: the tab's setting (SURFACES), all of it in Safe Bets below
+    config.order_ranker_short."""
+    cfg = settings()
+    w = getattr(cfg, SURFACES[surface])
+    if surface == "safe_bets" and w > 0 and n_scored < cfg.order_ranker_short:
+        return 1.0
+    return w
+
+
+def train_windows(end: dt.datetime) -> list[tuple[dt.datetime, dt.datetime]] | None:
+    """The training windows (start, end) for rankers learned at `end`, newest
+    first: ranker_train_windows of ranker_train_window_days each, back to
+    back. None: each user's own split."""
+    cfg = settings()
+    if cfg.ranker_train_window_days <= 0:
+        return None
+    step = dt.timedelta(days=cfg.ranker_train_window_days)
+    return [(end - (k + 1) * step, end - k * step) for k in range(max(1, cfg.ranker_train_windows))]
+
+
+@dataclass
+class _Queries:
+    """One tab's training queries, as train_tabs collects them."""
+    pool: list[int]
+    taken_pool: list[int] | None
+    key: dict
+    ips: float
+    ipw: dict[int, float] | None
+    age_p: float
+    Xs: list = field(default_factory=list)
+    ys: list = field(default_factory=list)
+    groups: list = field(default_factory=list)
+    qusers: list = field(default_factory=list)
+    n_pos: int = 0              # liked titles among the queries' candidates
+    n_empty: int = 0            # queries left out for want of scorable titles
+
+
+def train_tabs(pop: PopulationModel, stacker, store: ItemStore,
+               tabs: dict[str, tuple[list[int], list[int] | None]],
+               users: dict[int, list[dict]], seed: int = SEED,
+               names: tuple[str, ...] | None = None, relations: Relations | None = None,
+               taken_ranker: OrderRanker | None = None,
+               started: dict[int, dt.date] | None = None,
+               activity: Activity | None = None,
+               windows: list[tuple[dt.datetime, dt.datetime]] | None = None
+               ) -> dict[str, OrderRanker]:
+    """Fit the rankers of `tabs` (tab -> its eligible pool, and Safe Bets'
+    pool for Discover). `users` are lists the population model never saw
+    (entries with mal_id, score, status, at). Each user is split in time;
+    their older entries, cut to two of TRAIN_BUDGETS, make the query, the
+    newer ratings the labels. Split, budgets and the fitted user model do not
+    depend on the tab, so all tabs learn in one pass: each model is fitted
+    once and keeps its predictions for the next tab (scorer.predict_ids) -
+    the same rankers as one tab at a time, in two thirds of the time.
+    With `windows` (start, end; train_windows) every user is cut at a
+    window's start instead and what they rated before its end is the future,
+    a query in each window they rated >= 3 titles in: every query at one
+    moment, as lists are served.
+
+    A query is the pool less the user's whole list but the test titles;
+    with config.ranker_aired_only only the titles that had begun airing by
+    the cutoff (`started`: start dates), what a tab could have shown then.
+    `activity` (the population sample's) feeds TIME_FEATURES at each cutoff.
+    Discover starts where Safe Bets ends: with a taken pool (Safe Bets')
+    the hand-built Safe Bets top LIST_LIMIT leaves each Discover query.
 
     With `relations` (config.ranker_train_as_served) the query is what
     production offers at the cutoff instead: the pool less the list as it
@@ -415,105 +697,169 @@ def train(pop: PopulationModel, stacker, store: ItemStore, pool: list[int],
     Safe Bets top is ordered as served, with `taken_ranker` mixed in at
     order_ranker_weight; and each user draws from a random stream of their
     own. Measured no better (2026-10-24), so not the default."""
-    import lightgbm as lgb
-
     from .. import rank
     from .scorer import HybridScorer
     from .service import blend_mode, blend_opts
     t0 = time.time()
     cfg = settings()
-    names = names or FEATURES
-    key = surface_key(surface)
-    ipw = inverse_propensity(pop, pool, cfg.order_ranker_ips) if cfg.order_ranker_ips > 0 else None
-    age_p = age_balance(surface)
-    Xs, ys, groups, qusers = [], [], [], []
+    tab_names = {tab: names or feature_names(tab) for tab in tabs}
+    dislike = cfg.ranker_dislike_gain
+    if cfg.ranker_aired_only and started is None:
+        raise ValueError("ranker_aired_only: train_tabs needs the titles' start dates")
+    qs = {}
+    for tab, (pool, taken_pool) in tabs.items():
+        ips_p = ranker_ips(tab)
+        qs[tab] = _Queries(pool, taken_pool, surface_key(tab), ips_p,
+                           inverse_propensity(pop, pool, ips_p) if ips_p > 0 else None,
+                           age_balance(tab))
+    candidates = {m for q in qs.values() for m in (*q.pool, *(q.taken_pool or ()))}
+    years = {m: (store.rows.get(m) or {}).get("season_year") for m in candidates}
     shared_rng = np.random.default_rng(seed + 11)
     for u in sorted(users):
         es = users[u]
-        scored_all = [(e["mal_id"], float(e["score"]), e["at"]) for e in es if e["score"] > 0]
+        # what the user logged in bulk is no label but a title they knew and did
+        # not go on to watch (recsys/backlog.py, config.ranker_skip_backlog)
+        logged = backlog(es, cfg.ranker_skip_backlog)
+        scored_all = [(e["mal_id"], float(e["score"]), e["at"]) for e in es
+                      if e["score"] > 0 and e["mal_id"] not in logged]
         if len(scored_all) < 20:
             continue
         # as served: a stream of the user's own, so their split and budgets
         # do not move when other users join or leave the training set
         trng = user_rng("ltr", seed, u) if relations is not None else shared_rng
-        _, test_s, cutoff = split_user(scored_all, trng)
-        mean = float(np.mean([s for _, s, _ in scored_all]))
-        test_ids = {m for m, _, _ in test_s}
-        history = [e for e in es if e["mal_id"] not in test_ids and e["at"] < cutoff]
-        if relations is not None:
-            listed = {e["mal_id"] for e in history} | relations.exclusions(history)
+        if windows is not None:
+            cuts = [(w0, t) for w0, w1 in windows
+                    if len(t := [x for x in scored_all if w0 <= x[2] < w1]) >= 3]
         else:
-            listed = {e["mal_id"] for e in es} - test_ids
-        rows = [_row(store, m) for m in pool if m not in listed]
-        for budget in trng.choice(TRAIN_BUDGETS, 2, replace=False):
-            if len(history) < budget:
-                continue
-            seen = [history[i] for i in trng.permutation(len(history))[:budget]]
-            sc, im, li = history_examples(seen, cutoff)
-            if len(sc) < 5:
-                continue
-            um = fit_user(pop, stacker, store, sc, im, mode=blend_mode(len(sc)),
-                          blend_of="personal", **blend_opts(), listed=li)
-            scorer = HybridScorer(um, cfg.model_mode, {}, {}, (1.0, 0.0),
-                                  {e.mal_id: e.score for e in sc}, {})
-            fam = {g for e in seen for g in ((store.rows.get(e["mal_id"]) or {})
-                                             .get("mal_genres") or [])}
-            q_rows = rows
-            taste, ages = user_taste(seen, store), age_taste(seen, store, cutoff.year)
-            if taken_pool is not None:
-                sb_rows = [_row(store, m) for m in taken_pool if m not in listed]
-                sb_ctx = (RankContext(taken_ranker, fam, genre_mix(li, store), len(sc),
-                                      cfg.order_ranker_weight, taste, ages)
-                          if relations is not None and taken_ranker is not None
-                          and cfg.order_ranker_weight > 0 else None)
-                sb = rank.order_terms(scorer, sb_rows, familiar=fam, learned=sb_ctx,
-                                      **surface_key("safe_bets"))
-                gone = {sb_rows[k]["mal_id"] for k in np.argsort(-sb.key)[:LIST_LIMIT]}
-                q_rows = [r for r in rows if r["mal_id"] not in gone]
-            terms = rank.order_terms(scorer, q_rows, familiar=fam, **key)
-            ids = [r["mal_id"] for r in q_rows]
-            order = shortlist(terms)
-            X = features(scorer, terms, order, ids, fam, genre_mix(li, store), len(sc), store,
-                         taste, names, ages)
+            _, test_s, cutoff = split_user(scored_all, trng)
+            cuts = [(cutoff, test_s)]
+        mean = float(np.mean([s for _, s, _ in scored_all]))
+        for cutoff, test_s in cuts:
+            test_ids = {m for m, _, _ in test_s}
             test = {m: s for m, s, _ in test_s}
-            weights = ipw
-            if age_p > 0:
-                aw = age_weights(test, mean, ages, store, age_p)
-                weights = {m: (ipw or {}).get(m, 1.0) * aw.get(m, 1.0)
-                           for m in (ids[k] for k in order)}
-            y = _labels([ids[k] for k in order], test, mean, weights)
-            if y.sum() == 0:
-                continue                    # a query with no positive teaches nothing
-            Xs.append(X); ys.append(y); groups.append(len(y)); qusers.append(u)
-    X, y = np.vstack(Xs), np.concatenate(ys)
-    log.info("order ranker: %d queries, %d candidates, %d positives [%.0fs]",
-             len(groups), len(y), int((y > 0).sum()), time.time() - t0)
-    # a fifth of the users for early stopping
-    users_q = sorted(set(qusers))
+            history = [e for e in es if e["mal_id"] not in test_ids and e["at"] < cutoff]
+            dropped = {e["mal_id"] for e in es if e["status"] == "dropped" and e["at"] >= cutoff
+                       and e["mal_id"] not in logged}
+            if relations is not None:
+                listed = {e["mal_id"] for e in history} | relations.exclusions(history)
+            else:
+                # the whole list but the test titles - and but what the user went
+                # on to log in bulk: known already, a candidate they did not go
+                # on to watch, as the benchmark and production meet it
+                listed = {e["mal_id"] for e in es} - test_ids - {
+                    e["mal_id"] for e in es if e["mal_id"] in logged and e["at"] >= cutoff}
+            if started is not None and cfg.ranker_aired_only:
+                # what a tab could have shown then: neither a candidate nor, in
+                # the age shares of the liked future (age_weights), a like
+                day = cutoff.date()
+                listed = listed | {m for m in candidates
+                                   if not aired_by(started.get(m), years.get(m), day)}
+                test = {m: s for m, s in test.items()
+                        if aired_by(started.get(m), (store.rows.get(m) or {}).get("season_year"),
+                                    day)}
+            rows = {tab: [_row(store, m) for m in q.pool if m not in listed]
+                    for tab, q in qs.items()}
+            for budget in trng.choice(TRAIN_BUDGETS, 2, replace=False):
+                if len(history) < budget:
+                    continue
+                seen = [history[i] for i in trng.permutation(len(history))[:budget]]
+                sc, im, li = history_examples(seen, cutoff)
+                if len(sc) < 5:
+                    continue
+                um = fit_user(pop, stacker, store, sc, im, mode=blend_mode(len(sc)),
+                              blend_of="personal", **blend_opts(), listed=li)
+                scorer = HybridScorer(um, cfg.model_mode, {}, {}, (1.0, 0.0),
+                                      {e.mal_id: e.score for e in sc}, {})
+                fam = {g for e in seen for g in ((store.rows.get(e["mal_id"]) or {})
+                                                 .get("mal_genres") or [])}
+                taste, ages = user_taste(seen, store), age_taste(seen, store, cutoff.year)
+                profile = genre_mix(li, store)
+                for tab, q in qs.items():
+                    q_rows = rows[tab]
+                    if q.taken_pool is not None:
+                        sb_rows = [_row(store, m) for m in q.taken_pool if m not in listed]
+                        sb_ctx = (RankContext(taken_ranker, fam, profile, len(sc),
+                                              mix_weight("safe_bets", len(sc)), taste, ages,
+                                              activity, cutoff.timestamp())
+                                  if relations is not None and taken_ranker is not None
+                                  and cfg.order_ranker_weight > 0 else None)
+                        sb = rank.order_terms(scorer, sb_rows, familiar=fam, learned=sb_ctx,
+                                              **surface_key("safe_bets"))
+                        gone = {sb_rows[k]["mal_id"] for k in np.argsort(-sb.key)[:LIST_LIMIT]}
+                        q_rows = [r for r in q_rows if r["mal_id"] not in gone]
+                    terms = rank.order_terms(scorer, q_rows, familiar=fam, **q.key)
+                    ids = [r["mal_id"] for r in q_rows]
+                    order = shortlist(terms)
+                    if len(order) < 3:
+                        # nothing to order (met once, training on windows)
+                        if not q.n_empty:
+                            log.warning("order ranker (%s): user %s at %s, %d of %d entries, "
+                                        "%d candidates, %d scorable: no query", tab, u,
+                                        cutoff.date(), budget, len(history), len(q_rows),
+                                        int(terms.ok.sum()))
+                        q.n_empty += 1
+                        continue
+                    X = features(scorer, terms, order, ids, fam, profile, len(sc), store, taste,
+                                 tab_names[tab], ages, activity, cutoff.timestamp())
+                    weights = q.ipw
+                    if q.age_p > 0:
+                        aw = age_weights(test, mean, ages, store, q.age_p)
+                        weights = {m: (q.ipw or {}).get(m, 1.0) * aw.get(m, 1.0)
+                                   for m in (ids[k] for k in order)}
+                    y = _labels([ids[k] for k in order], test, mean, weights, dislike, dropped)
+                    if y.min() == y.max():
+                        continue            # a query that grades every title alike teaches nothing
+                    q.n_pos += sum(1 for k in order if test.get(ids[k], 0) >= max(mean, 7.0))
+                    q.Xs.append(X)
+                    q.ys.append(y)
+                    q.groups.append(len(y))
+                    q.qusers.append(u)
+    return {tab: _fit_ranker(q, tab, tab_names[tab], dislike, relations is not None, t0)
+            for tab, q in qs.items()}
+
+
+def _fit_ranker(q: _Queries, surface: str, names: tuple[str, ...], dislike: float,
+                served: bool, t0: float) -> OrderRanker:
+    """LightGBM's lambdarank on one tab's queries, a fifth of the users kept
+    for early stopping."""
+    import lightgbm as lgb
+    X, y = np.vstack(q.Xs), np.concatenate(q.ys)
+    log.info("order ranker (%s): %d queries, %d candidates, %d positives, %d without "
+             "scorable titles [%.0fs]", surface, len(q.groups), len(y), q.n_pos, q.n_empty,
+             time.time() - t0)
+    users_q = sorted(set(q.qusers))
     val_u = set(users_q[::5])
-    tr = [k for k, u in enumerate(qusers) if u not in val_u]
-    va = [k for k, u in enumerate(qusers) if u in val_u]
-    ofs = np.cumsum([0] + groups)
+    tr = [k for k, u in enumerate(q.qusers) if u not in val_u]
+    va = [k for k, u in enumerate(q.qusers) if u in val_u]
+    ofs = np.cumsum([0] + q.groups)
 
     def take(idx):
         return (np.vstack([X[ofs[k]:ofs[k + 1]] for k in idx]),
-                np.concatenate([y[ofs[k]:ofs[k + 1]] for k in idx]), [groups[k] for k in idx])
+                np.concatenate([y[ofs[k]:ofs[k + 1]] for k in idx]), [q.groups[k] for k in idx])
     Xt, yt, gt = take(tr)
     Xv, yv, gv = take(va)
     params = dict(LGBM)
-    if ipw is not None or age_p > 0:
+    long_fit = settings().ranker_long_fit
+    if long_fit:
+        params["n_estimators"] = LONG_FIT_TREES
+    if q.ipw is not None or q.age_p > 0:
         params["label_gain"] = [k / IPS_STEPS for k in range(IPS_MAX_LABEL + 1)]
+    elif dislike > 0:
+        params["label_gain"] = [0.0, dislike, 1.0 + dislike, 3.0 + dislike]
     ranker = lgb.LGBMRanker(**params)
-    ranker.fit(Xt, yt, group=gt, eval_set=[(Xv, yv)], eval_group=[gv], eval_at=[10, 50],
-               callbacks=[lgb.early_stopping(50, verbose=False)])
+    ranker.fit(Xt, yt, group=gt, eval_set=[(Xv, yv)], eval_group=[gv],
+               eval_at=[50] if long_fit else [10, 50],
+               callbacks=[lgb.early_stopping(LONG_FIT_PATIENCE if long_fit else 50,
+                                             verbose=False)])
+    log.info("order ranker (%s): %d trees", surface, int(ranker.best_iteration_ or 0))
     gain = ranker.booster_.feature_importance("gain")
     tot = float(gain.sum()) or 1.0
-    meta = {"users": len(users_q), "queries": len(groups), "candidates": len(y),
-            "positives": int((y > 0).sum()), "trees": int(ranker.best_iteration_ or 0),
+    meta = {"users": len(users_q), "queries": len(q.groups), "candidates": len(y),
+            "positives": q.n_pos, "trees": int(ranker.best_iteration_ or 0),
             "gain": {n: round(float(v) / tot, 4) for n, v in zip(names, gain)},
             "features": list(names), "settings": fingerprint(), "surface": surface,
-            "ips": cfg.order_ranker_ips, "age_balance": age_p,
-            "pool": "production" if relations else "eligible",
+            "ips": q.ips, "age_balance": q.age_p, "dislike_gain": dislike,
+            "pool": "production" if served else "eligible",
             "seconds": round(time.time() - t0, 1)}
     return OrderRanker(ranker.booster_.model_to_string(num_iteration=ranker.best_iteration_),
                        meta)
@@ -572,12 +918,14 @@ def surface_pool(store: ItemStore, derived: frozenset[int] | set[int], surface: 
     return out
 
 
-def train_for_active(max_users: int = 2400, surface: str = "safe_bets") -> dict:
-    """Train a ranker for the active population model's `surface` and store it."""
-    from psycopg.types.json import Jsonb
-
-    from ..db import conn, one, returned
-    from ..surfaces import derived_ids
+def train_for_active(max_users: int = 2400, surfaces: tuple[str, ...] = ("safe_bets",)
+                     ) -> list[dict]:
+    """Train rankers for the active population model's `surfaces` and store
+    them: in one pass (train_tabs), or one tab at a time in the given order
+    when trained as served, as Discover's queries then read Safe Bets' stored
+    ranker."""
+    from ..db import one, query
+    from ..surfaces import derived_ids, sequel_ids
     from .pool import relations
     from .service import active_global, item_store
     row = one("SELECT id FROM global_model WHERE active")
@@ -586,30 +934,49 @@ def train_for_active(max_users: int = 2400, surface: str = "safe_bets") -> dict:
         raise RuntimeError("no active population model")
     store = item_store()
     users = stacker_lists(max_users)
-    derived = derived_ids()
-    tab_pool = surface_pool(store, derived, surface)
-    taken = safe_bets_pool(store, derived) if surface == "discover" else None
-    rel = (relations({m for m, r in store.rows.items() if r.get("format_class") == "main"},
-                     set(tab_pool) | set(taken or ()))
-           if settings().ranker_train_as_served else None)
-    ranker = train(gm.pop, gm.stacker, store, tab_pool, users, surface=surface,
-                   taken_pool=taken, relations=rel,
-                   taken_ranker=active_ranker("safe_bets")
-                   if taken is not None and rel is not None else None)
+    # what the tabs never show is no candidate to learn from: side stories,
+    # recaps and, since 2026-11-06, every sequel (surfaces.known_story_ids) -
+    # a third of the titles people went on to like, with the high MAL score
+    # and co-occurrence of a story they already follow
+    derived = derived_ids() | sequel_ids()
+    tabs = {s: (surface_pool(store, derived, s),
+                safe_bets_pool(store, derived) if s == "discover" else None) for s in surfaces}
+    started = {r["mal_id"]: r["start_date"]
+               for r in query("SELECT mal_id, start_date FROM anime WHERE start_date IS NOT NULL")}
+    activity = sample_activity() if settings().ranker_time_features else None
+    windows = train_windows(dt.datetime.now(dt.UTC))
+    if not settings().ranker_train_as_served:
+        return [_store_ranker(row["id"], s, r) for s, r in train_tabs(
+            gm.pop, gm.stacker, store, tabs, users, started=started, activity=activity,
+            windows=windows).items()]
+    out = []
+    main = {m for m, r in store.rows.items() if r.get("format_class") == "main"}
+    for s, (pool, taken) in tabs.items():
+        r = train(gm.pop, gm.stacker, store, pool, users, surface=s, taken_pool=taken,
+                  relations=relations(main, set(pool) | set(taken or ())),
+                  taken_ranker=active_ranker("safe_bets") if taken is not None else None,
+                  started=started, activity=activity, windows=windows)
+        out.append(_store_ranker(row["id"], s, r))
+    return out
+
+
+def _store_ranker(gid: int, surface: str, ranker: OrderRanker) -> dict:
+    from psycopg.types.json import Jsonb
+
+    from ..db import conn, returned
     with conn() as c, c.cursor() as cur:
         cur.execute("INSERT INTO order_ranker (global_model_id, surface, meta, artifact)"
                     " VALUES (%s,%s,%s,%s) RETURNING id",
-                    (row["id"], surface, Jsonb(ranker.meta), ranker.dumps()))
+                    (gid, surface, Jsonb(ranker.meta), ranker.dumps()))
         rid = returned(cur)["id"]
         # the newest two per population model and tab are plenty
         cur.execute("DELETE FROM order_ranker WHERE global_model_id=%s AND surface=%s"
                     " AND id NOT IN (SELECT id FROM order_ranker WHERE global_model_id=%s"
                     "  AND surface=%s ORDER BY id DESC LIMIT 2)",
-                    (row["id"], surface, row["id"], surface))
+                    (gid, surface, gid, surface))
         c.commit()
-    log.info("order ranker %s (%s) for population model %s: %s", rid, surface, row["id"],
-             ranker.meta)
-    return {"id": rid, "global_model_id": row["id"], **ranker.meta}
+    log.info("order ranker %s (%s) for population model %s: %s", rid, surface, gid, ranker.meta)
+    return {"id": rid, "global_model_id": gid, **ranker.meta}
 
 
 _CURRENT = """SELECT id FROM order_ranker WHERE global_model_id =
@@ -665,7 +1032,6 @@ def context_for(user_id: int, model, surface: str = "safe_bets") -> RankContext 
                         " no ranker for the current settings (%s); hand-built order until"
                         " `malrec ranker train`", surface, fingerprint())
         return None
-    import datetime as dt
 
     from ..db import query
     from ..rank import familiar_genres
@@ -675,6 +1041,10 @@ def context_for(user_id: int, model, surface: str = "safe_bets") -> RankContext 
                     " coalesce(finished_at::timestamptz, updated_at) AS at"
                     " FROM list_entry WHERE user_id=%s", (user_id,))
     store = item_store()
+    now = dt.datetime.now(dt.UTC)
+    timed = any(n in TIME_FEATURES for n in ranker.meta.get("features") or ())
     return RankContext(ranker, familiar_genres(user_id), genre_profile(user_id),
-                       len(model._scores), w, user_taste(entries, store),
-                       age_taste(entries, store, dt.datetime.now(dt.UTC).year))
+                       len(model._scores), mix_weight(surface, len(model._scores)),
+                       user_taste(entries, store),
+                       age_taste(entries, store, now.year),
+                       activity_now() if timed else None, now.timestamp())

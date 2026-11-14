@@ -11,6 +11,7 @@ away.
 """
 from __future__ import annotations
 
+import datetime as dt
 import logging
 from typing import Any
 
@@ -27,7 +28,15 @@ from .db import one, query, require_one, scalar
 from .model import cached_model, feature_importance, load_latest
 from .rank import familiar_genres, relevance_bonus
 from .recsys.scorer import HybridScorer
-from .surfaces import SPECS, SURFACES, Filters, _Share, build_surface, mark_shared, read_ranked
+from .surfaces import (
+    SPECS,
+    Filters,
+    _Share,
+    build_surface,
+    mark_shared,
+    read_ranked,
+    shown_surfaces,
+)
 
 log = logging.getLogger(__name__)
 
@@ -105,7 +114,7 @@ def health() -> dict:
 
 @app.get("/surfaces")
 def surfaces(v: Approved) -> list[dict]:
-    return [{"name": s, "description": SPECS[s].description} for s in SURFACES]
+    return [{"name": s, "description": SPECS[s].description} for s in shown_surfaces()]
 
 
 def _csv(v: str | None) -> list[str]:
@@ -126,7 +135,7 @@ def recommendations(
     year_max: int | None = Query(None, ge=1900, le=2100),
     exclude_genres: str | None = Query(None, max_length=1000),
 ) -> dict:
-    if surface not in SURFACES:
+    if surface not in shown_surfaces():
         raise HTTPException(404, f"unknown surface {surface!r}")
     uid = target_user(v, user)
     filters = Filters(_csv(types), eps_min, eps_max, year_min, year_max, _csv(exclude_genres))
@@ -166,6 +175,14 @@ def explain(mal_id: int, v: Approved, user: str | None = None, surface: str = "d
                * float(cand["novelty"]))
         bonus, pop_b = float(cand["bonus"] or 0.0), float(cand["pop_bonus"] or 0.0)
         risk = float(cand["risk"] or 0.0)
+        from .surfaces import known_already, passed_over
+        passed = passed_over(uid).get(mal_id, 0.0)
+        known = 0.0
+        if surface == "safe_bets" and settings().known_penalty > 0:
+            a = one("SELECT mal_popularity, season_year FROM anime WHERE mal_id=%s", (mal_id,))
+            known = known_already([(mal_id, a["mal_popularity"], a["season_year"])] if a else [],
+                                  float(cand["personal_share"]),
+                                  dt.datetime.now(dt.UTC).year).get(mal_id, 0.0)
         # The list is sorted by this order score, not by the predicted score
         # alone; every term that went into it is reported, so the placement of
         # two neighbours can always be read off the panel.
@@ -176,8 +193,11 @@ def explain(mal_id: int, v: Approved, user: str | None = None, surface: str = "d
                           "memory_bonus": round(bonus - pop_b + risk, 3),
                           "risk_penalty": round(-risk, 3),
                           "popularity_bonus": round(pop_b, 3),
+                          "passed_over": round(passed, 3),
+                          "known_already": round(known, 3),
                           "predicted": round(float(cand["predicted"]), 2),
-                          "order_score": round(float(cand["predicted"]) + rel + bonus + nov, 2)}
+                          "order_score": round(float(cand["predicted"]) + rel + bonus + nov
+                                               + passed + known, 2)}
         out["ranking"] = ranking
         if risk > 0.005 and isinstance(model, HybridScorer):
             # the stored penalty, split by reason in the proportions the

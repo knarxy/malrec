@@ -28,7 +28,7 @@ audit:        ; scripts/audit.sh
 
 # Exact versions with hashes. Edit the ranges in pyproject.toml, then run this
 # on purpose; the images install requirements.lock and nothing newer.
-LOCK_OPTS := --generate-hashes --python-version 3.12 --python-platform x86_64-manylinux_2_28 --no-header
+LOCK_OPTS := --generate-hashes --python-version 3.15 --python-platform x86_64-manylinux_2_28 --no-header
 lock:
 	.venv/bin/uv pip compile pyproject.toml $(LOCK_OPTS) -o requirements.lock
 	.venv/bin/uv pip compile pyproject.toml --extra dev -c requirements.lock $(LOCK_OPTS) -o requirements-dev.lock

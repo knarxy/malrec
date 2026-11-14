@@ -86,6 +86,59 @@ def test_the_nightly_sync_reads_approved_accounts_only(monkeypatch):
     assert asked and "status = 'approved'" in asked[0]
 
 
+@pytest.fixture()
+def nightly_mal(monkeypatch):
+    """The nightly sync against a fake MAL: `refused` are the tokens MAL
+    answers 401 to, `public` whether the list can be read without one;
+    `stored` the token the session holds, `fresh` what a refresh gives
+    (None: refused). Returns the tokens each read used."""
+    from malrec.clients.mal import MalApiError
+    state = {"refused": {"old"}, "public": True, "stored": "old", "fresh": "new"}
+    reads: list = []
+
+    def sync_user_list(name, enrich=True, token=None):
+        reads.append(token)
+        if token in state["refused"]:
+            raise MalApiError(401, "MAL /users/@me/animelist -> 401")
+        if token is None and not state["public"]:
+            raise MalApiError(403, "MAL /users/x/animelist -> 403")
+        return {}
+
+    def token_for(uid, refresh=False):
+        return state["fresh"] if refresh else state["stored"]
+    monkeypatch.setattr("malrec.ingest.jobs.sync_user_list", sync_user_list)
+    monkeypatch.setattr(refresh, "token_for", token_for)
+    return state, reads
+
+
+def test_a_refused_token_is_refreshed_once(nightly_mal):
+    _, reads = nightly_mal
+    assert "refreshed" in refresh.sync_list(1, "u")
+    assert reads == ["old", "new"]
+
+
+def test_a_refused_token_that_cannot_be_refreshed_reads_the_public_list(nightly_mal):
+    state, reads = nightly_mal
+    state["fresh"] = None                   # MAL refuses the refresh: session gone
+    assert "read as public" in refresh.sync_list(1, "u")
+    assert reads == ["old", None]
+    state["public"] = False                 # a private list: say what to do
+    with pytest.raises(RuntimeError, match="sign in again"):
+        refresh.sync_list(1, "u")
+
+
+def test_only_a_refused_token_is_retried(nightly_mal):
+    from malrec.clients.mal import MalApiError
+    state, reads = nightly_mal
+    state["stored"] = "good"
+    assert refresh.sync_list(1, "u") is None and reads == ["good"]
+    state.update(stored=None, public=False)  # no session: a private list fails as before
+    reads.clear()
+    with pytest.raises(MalApiError):
+        refresh.sync_list(1, "u")
+    assert reads == [None]
+
+
 def test_a_failed_rebuild_is_not_forgotten(monkeypatch):
     """ING-4: a sync that leaves the list as it was still rebuilds when the
     last finished build used another list."""

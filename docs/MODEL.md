@@ -225,7 +225,34 @@ Then:
   stops at the title it starts from: contradicting MAL and AniList edges made
   61 titles their own prerequisite - Danganronpa and Ao Haru Ride among them,
   never recommended - until 2026-10-24
+- **known stories** (Safe Bets, Discover, Hidden Gems) — no sequel (a title
+  with a main-format prequel: Up Next shows the next one, and one whose
+  prequel was rated low is no pick) and no film, OVA or special MAL lists as
+  another version of a title on the list (Code Geass I, the Berserk films,
+  Evangelion's Rebuild): on 2026-11-06 they held 8 % of the three tabs' top
+  20s. A remake as a series and a prequel film stay
+  (`surfaces.known_story_ids`). Up Next also continues a title finished
+  without a score, so no sequel is left without a tab
 - **franchise collapse** — one entry per franchise (Data, Series and franchises)
+- **passed over** (Safe Bets, Discover, Hidden Gems, This Season) — a title the
+  user has had on screen (the app's `card_seen` events) on more than three
+  days without adding, rating or turning it down loses up to
+  `passed_over_penalty` (1.0) points of its order key, 1 - exp(-(days - 3) / 4)
+  of it, counted over the last 90 days: on 2026-11-06 the reference profile's
+  Safe Bets had opened with the same eight titles for four weeks (Angel
+  Beats! seen on 21 days), and 6 of the 98 titles it had ever seen in the
+  three tabs were acted on. Order only - nothing is learned about taste from
+  it - applied at every build and every read, shown in "Why this?"
+- **known already** (Safe Bets; `known_penalty`, off) — a title two or more
+  years old among MAL's 300 most popular loses `known_penalty` x the
+  ranking share per log10 step inside those 300 (#30: one step, #3: two),
+  after the learned order, like passed over (`surfaces.known_already`).
+  Why it exists: a list says what was logged, not what was seen - with the
+  entries hidden from the model left in as candidates, 70 % of Safe Bets'
+  top 10 are titles the user has seen (median popularity #38-50), and the
+  titles rated straight from Safe Bets' cards are the famous old ones
+  (median #146, 14 years). Why it is off: see Evaluation and
+  `results_objective_2026-11-12.txt`
 - **genre balance** — calibrated re-ranking toward the user's genre mix
   (below, Rating round, ranges, genre balance)
 - **age balance** (Safe Bets, Discover, Hidden Gems) — the same toward the
@@ -237,8 +264,8 @@ Then:
 0.5). A LightGBM lambdarank model re-ranks the top 600 of the hand-built key
 and is mixed with it half and half (as z-scores, so the shift stays on the
 key's scale and rides in the stored bonus - filters and reranking on read
-stay consistent). It is trained per population model (`malrec ranker train`,
-~25 minutes; the monthly refresh does it after a new model) on ~2,300 of the
+stay consistent). It is trained per population model (`malrec ranker train`; the monthly
+refresh does it after a new model) on ~2,300 of the
 stacker's held-out lists, each cut at two of five history sizes (10-400 entries);
 a title is a positive if the user later rated it at least their mean (7+),
 a strong one at mean + 1.5 (9+). Its inputs are the key's own terms -
@@ -250,6 +277,15 @@ current title past the end of the training range, where the trees read
 they watched at this age, and how they rated it) and long-series taste: the share of started titles that run 50+ episodes,
 how they rate those against their mean, and how often they drop them. No
 hard length rule: the ranker learns per user whether long series land.
+Since 2026-11-06 also how closely the user's ratings follow MAL's score
+(`user_consensus`, their correlation, pulled toward the sample's 0.55 by 20
+pseudo-ratings) and how mainstream their list is (`user_mainstream`, the
+mean log popularity rank of what they started): MAL's score is the orders'
+strongest input (30 % of Safe Bets' gain), and how much it says about a
+user ranges from -0.22 to 0.82 across the app's accounts (the sample's
+middle 80 %: 0.30-0.73), their lists' median title from #146 to #4,312 by
+popularity. Without these the trees could only learn the average user's
+taste for acclaim and fame.
 Without a ranker for the active model, Safe Bets uses the hand key alone.
 
 The ranker is trained with the identity calibration, and since 2026-10-24
@@ -262,7 +298,8 @@ against Safe Bets' learned list - was measured on the production-pool
 benchmark (2026-10-24, `results_ranker_pool_2026-10-24.txt`): Safe Bets
 and Hidden Gems within noise, Discover recall@50 -.005 / -.007 at 150 /
 400 entries. No gain anywhere, so it is off, and the rankers keep learning
-from the whole eligible pool.
+from the whole eligible pool - since 2026-11-06 less every sequel, which no
+discovery tab shows any more (known stories, above; `surfaces.sequel_ids`).
 
 What the learned orders win **on the pool production shows** (audit
 2026-10-23, `results_audit_2026-10-23.txt`; the benchmark had counted those
@@ -274,14 +311,17 @@ profile's Discover recall is lower with its learned order (-.043, 6 of 8
 splits).
 
 **Discover and Hidden Gems** have learned orders of their own
-(`discover_ranker_weight`, `gems_ranker_weight` 0.5; since 2026-10-11), from
+(`discover_ranker_weight` 0.75, `gems_ranker_weight` 1; since 2026-10-11,
+Hidden Gems' at 0.5 until 2026-11-08), from
 the same pipeline and inputs, each trained on its tab's own pool: Discover's
 without the titles Safe Bets' top 60 shows for that list (ordered with Safe
 Bets' learned order, as served), Hidden Gems' its pool (below). Each is
-stored per population model and tab
-(`malrec ranker train --surface discover`, ~35 minutes each; without
-`--surface` every enabled tab is trained) and falls back to the hand key
-when missing. A stronger share for these two (0.75, audit B3, 2026-10-25)
+stored per population model and tab (`malrec ranker train --surface
+discover`; without `--surface` every enabled tab is trained, all in one
+pass - each list split and fitted once for every tab, 55 minutes for the
+three on the benchmark's 2,374 lists against 79 one after another; the
+models are bit for bit the same) and falls back to the hand key when
+missing. A stronger share for these two (0.75, audit B3, 2026-10-25)
 wins every gated metric - Discover recall@50 +.012 to +.014, hit@10 +.027 to
 +.040 - but all of it on titles at most a year old (their recall +.020 to
 +.025), while the older liked titles' falls (-.008 at 400 entries) and the
@@ -312,7 +352,7 @@ out from the other candidates.
 
 | surface | what it is |
 |---|---|
-| `safe_bets` | the primary list: strong fits, novelty ignored. Ordered by predicted score plus the relevance bonus, a model that weighs every rating equally (`safe_bets_memory_mix`) and the learned order, so two neighbours can sit out of score order; "Why this?" shows every term and the resulting order score |
+| `safe_bets` | the primary list: strong fits, novelty ignored. Ordered by predicted score plus the relevance bonus and the learned order at half weight, so two neighbours can sit out of score order; "Why this?" shows every term and the resulting order score |
 | `discover` | picks up where Safe Bets ends: never repeats it, balanced novelty, its own learned order |
 | `hidden_gems` | strong fit among titles with a small audience for their age (the member count a title of its age is on course for below what MAL's #1,200 has today, below #2,000's while under a year old; `recsys/popularity.py`), its own learned order |
 | `next_up` | the next full season or film of something you finished |
@@ -326,6 +366,48 @@ tv_special) by `format_class()` in the schema. MAL labels a four-minute joke
 short and a full second season both as "sequel", so without that split
 `next_up` fills with specials and buries the thing you actually want next.
 Every surface except `side_stories` shows main formats only.
+
+### Levers
+
+Each tab has a purpose and a few dials that move it toward or away from it,
+measured on the benchmark (`experiments/exp_dials.py`, 150 held-out users at
+25 / 150 / 400 entries, paired; `results_dials_2026-11-06.txt`). What a
+change trades is mostly *finding* (recall@50, hit@10: titles the user goes
+on to watch and like) against *landing* (like50: of the picks they watch,
+the share they like; bad10). On per-user splits the learned orders found
+more and landed worse and the prediction alone landed best; at one cutoff
+for everyone (`bench.py --asof 182`, the default since 2026-11-08) the
+learned orders find more and land the same, so the newer rows below are
+measured that way. Since 2026-11-09 the future it measures against leaves out what users logged in bulk
+(`recsys/backlog.py`: undated entries on a day with 20 or more of the user's entries - 28 % of the
+ratings after the cutoff, seen long ago and logged later); against it Safe Bets' top 10 finds less
+(hit@10 -.009 to -.015, `bt0_T`): part of its hits were famous titles logged late.
+
+| tab, purpose | dial | what it does (measured) |
+|---|---|---|
+| Safe Bets: what you will most likely love | `order_ranker_weight` (0.5) | the learned order's share. All of it finds more at every size (recall@50 +.014 / +.021 / +.016 at 25 / 150 / 400 entries, 2026-11-08), but from 150 entries on by taking Discover's new titles: the three tabs together do not move, Discover's IPS recall halves, like50 -.023 at 400 and the reference profile's top 10 lose; only at 25 entries a gain (the three tabs +.011). On per-user splits the older liked titles lost (-.018) |
+| | `order_ranker_short` (40) | below this many ratings Safe Bets' learned order has the whole share: at 25 entries recall@50 +.014, hit@10 +.017, the three tabs together +.011, Discover within noise; longer lists keep 0.5 (2026-11-08) |
+| | `safe_bets_memory_mix` (0.5 in compose) | the every-rating-equal model's share; off drifts long lists to the new season (older liked titles -.009 at 400 entries, 2026-11-07); at one cutoff for everyone, off finds less at 150 entries (recall@50 -.008) and on the reference profile (`mm0_T`, 2026-11-08) |
+| | `ranker_signal_features` (safe_bets in compose) | Safe Bets' learned order also sees the population model's parts apart (kNN and MF deviation, rating evidence, co-occurrence, EASE): the reference profile's recall@50 .423 -> .484 and hit@10 .363 -> .413 (no split worse); the sampled users' +.010 at 150 entries, taken from Discover, the three tabs together unchanged (`sigsb_T`, 2026-11-08). Every tab's: Hidden Gems' top 10 at 400 entries -.020 (`s_T`) |
+| Discover: what you would like but not come across on your own | `discover_novelty_weight` (1.0) | the less known up: 0 -> 3 takes the top 20's median title from #553 to #2,087 (150 entries); below 1 adds bad picks and loses lesser-known hits, above 1 costs hit@10 |
+| | `discover_ranker_weight` (0.75) | 1.0: within noise but for Discover's top 10 at 25 entries (+.008), landing a little worse (2026-11-08); on per-user splits it found more at 25 entries and landed worse from 150 on (like50 -.041 / -.060) |
+| | `discover_gems_every` (3 in compose) | one discovery tab: every 3rd slot of Discover is the next of Hidden Gems' own list (its pool and learned order), the gems marked "Geheimtipp"; Hidden Gems is no tab of its own. Against Discover alone recall@50 .054 -> .064 at 150 entries and .051 -> .077 at 400, top 10 .029 -> .039, unchanged at 25 and on the reference profile's top 10. One learned order over both pools (`dg_T`) found hardly more than Discover: Hidden Gems' strength is its own pool (2026-11-08) |
+| Up Next / Side Stories: what you go on with | `next_up_order` (learned in compose) | a learned order (`recsys/next_order.py`: freshness, the prequel's score and how long ago it was finished, how raters move, popularity; not MAL's score) puts 65-66 % of the continuations users began next in the first 5, the fresh rule 53 %, the order served before 40 %; the liked ones +.05 to +.07 over fresh; the reference profile as before (`unk_T`, 2026-11-08). Trained by `malrec ranker train` (about 90 minutes), the fresh rule until then |
+| | `side_stories_order` (fresh in compose) | the prediction plus a point for a title that just began airing, fading over a year: of the continuations users began next, Up Next's first 5 held 40-43 % as served and 52-53 % so, the liked ones in the first 5 +.10 to +.14, the reference profile as before; the newest first alone found more begun (60 %) but fewer liked and cost the reference profile; Side Stories the same way, weaker (`un_T`, `un2_T`, 2026-11-08) |
+| Hidden Gems: lesser-known fits (every 3rd slot of Discover) | `gems_novelty_weight` (2.2) | within noise from 0 to 4: the pool is lesser-known already |
+| | `gems_ranker_weight` (1) | the learned order alone: against 0.5 its top 10 finds .009 / .026 / .039 -> .035 / .049 / .069 liked titles at 25 / 150 / 400 entries and recall@50 +.013 / +.029 at 150 / 400, the older titles within noise, a few more of the watched picks disliked (2026-11-08, one cutoff for everyone); nothing else moves, the pool is its own. On per-user splits 0 had landed better and 0.75 worse |
+| every tab | `passed_over_penalty` (1.0) | the top of a tab turns over; not measurable offline (no views in the benchmark), watched in the report's "seen" table |
+| learned orders | `ranker_dislike_gain` (0.25) | watched and hated below never watched in the labels; with the user features and the sequel-free pool, against the rankers before (2026-11-07, 300 users per group): fewer bad picks (Discover's top 10 -.005 to -.010, Hidden Gems' -.005 and Safe Bets' -.003 at 400 / 25 entries), more of the watched picks liked at 400 entries (+.007 / +.026 / +.038 for Safe Bets / Discover / Hidden Gems), finding within noise but Discover's IPS recall (-.003 to -.004) |
+
+The night's acceptance (2026-11-07, `experiments/bench.py`, 300 users per
+group, against the same build with the rankers before): every lever at once
+failed the gate - the learned order's whole share on short lists, the
+long-memory mix off and a penalty for titles long known and never started
+(exposure, Liang et al. 2016: famous, out for years, a list kept for years;
+0.3 in Safe Bets, 0.6 in Discover) each move a list to the new season, and
+exposure took Discover's older liked titles -.011 to -.017 on its own. None
+of the three is taken; the new rankers alone pass. exp_dials had not looked
+at the older titles' recall, the gate's guard against that drift.
 
 ## Evaluation
 
@@ -398,6 +480,18 @@ old title makes it "new". Dating it by its start date instead was tested
 (reference profile .796 vs .785, 5 of 8 splits) - the edit is when the opinion
 was formed. Kept. `malrec eval-prospective` compares predictions as they were shown with
 scores given afterwards - the one test the model cannot have seen.
+**The admin report** (`malrec report`, "Bericht erstellen") leads with the
+lists themselves (`learn.tab_quality`): per tab, the titles it put in
+someone's top 10 in the last 90 days and what happened within four weeks of
+the first showing - added, rated at least the user's mean, rated more than
+a point under it or dropped, "Not for me" - as the mean over accounts. Its
+per-account gate (rank correlation on the 8 newest splits against the
+community score and mean + item bias) is also given on the first title of
+each series new to the user: 16-51 % of the app users' newest ratings were
+sequels and other versions of series on their list (2026-11-06), whose
+scores follow from the season before, and the discovery tabs recommend
+neither. On new series the model led both baselines for the app users
+(.50 vs .38 and .42).
 `malrec eval-lists --cut DATE [--surface S] [--days N]` asks the same of a
 ranking change at list level: of a tab's top 10 shown before and after the
 date, how many were added, started or rated at least the user's mean
@@ -621,6 +715,71 @@ Notes on method, each learned the hard way:
   4e-6, with the taste vector and every recency weight computed from the
   cutoff so nothing after it leaks in.
 - **Temporal, not random, splits** for anything time-dependent (below).
+- **Only what had aired by the cutoff** (2026-11-07). Until then the
+  benchmark and the learned orders' training took every title of the
+  snapshot as a candidate at a user's cutoff, with the snapshot's members,
+  score and scorers: 41 % of the liked future titles had not aired at the
+  cutoff (73 % of the new ones), and 24 % of the candidates. The orders
+  partly learned which of a cutoff's upcoming shows would become hits from
+  numbers nobody had then. `bench.AIRED_ONLY` keeps a title as a candidate,
+  a like or a dislike only if it aired by the cutoff (a result file says
+  which mode it was run in; the two are not comparable), and
+  `ranker_aired_only` trains the orders the same way.
+- **One cutoff for everyone** (`bench.py --asof DAYS`, 2026-11-07). The
+  per-user splits put the median held-out user's cutoff 3.9 years before
+  the snapshot (a quarter more than 7.5 years), only 13 % within a year:
+  a user of 2022, scored with 2026's members, scorers and co-watching.
+  With `--asof 182` every held-out user is cut at one date half a year
+  before the snapshot; the population model, the stacker and the learned
+  orders learn only from what came before it, MAL's member and scorer
+  counts and popularity rank are taken back to it from the sample's own
+  entries (`as_of_popularity`: old titles keep 97 % of today's members,
+  those aired in the year before it 81 %), and what a user rated after it
+  is their future (1,306 of the 2,740 held-out users rated at least 3
+  titles then, median 17). That is how production stands at any moment.
+  Measured this way, the learned orders as served beat the hand key in
+  every group and tab: Safe Bets' recall@50 .114 / .134 / .149 -> .130 /
+  .160 / .182 at 25 / 150 / 400 entries, the three tabs' first 50
+  together .142 / .183 / .198 -> .192 / .234 / .265, hit@10 up throughout.
+  Most of it is in titles at most a year old, but the older ones do not
+  lose, and like50 and bad10 stay within noise. On per-user splits the
+  same orders found more and landed worse.
+- **Whole lists** (`bench.py --whole N`, 2026-11-12). The sampled groups
+  show the model a random 25 / 150 / 400 entries of a list and take the
+  rest out of the candidates. No account of the app looks like the first
+  two: the fourteen with a list have 61 to 2,477 ratings, eleven more than
+  200. `--whole N` adds N held-out users on their whole list before the
+  cutoff (60 entries or more; median 741). The same users on a random 400
+  of their entries and on the whole list: hit@10 .083 -> .090, recall@50
+  unchanged - the 400 group stands in for a long list, the 25 and 150
+  groups for an account the app does not have yet. The learned order's
+  gain over the hand key holds on whole lists (hit@10 +.018).
+- **Beyond this season** (`hit10p`, `r50p`, described). A fifth to a third
+  of Safe Bets' top-10 hits are titles that began airing in the 120 days
+  before the cutoff - what the This Season tab lists - and for a title
+  airing at the cutoff the benchmark's MAL score is the snapshot's. The two
+  metrics count hits and recall on the other liked titles, so a move to
+  the running season reads as what it is. `q50`: the titles put on Plan to
+  Watch after the cutoff in a tab's first 50 (described).
+- **What the learned orders' labels ask** (2026-11-12,
+  `results_objective_2026-11-12.txt`). Of a Safe Bets shortlist of 600,
+  1.2-1.5 % of the titles are begun in the half year after the cutoff, and
+  57 % of those then rated are liked: a query's labels say almost only
+  *begun*. The learned order tells begun from not begun (AUC .78-.81; the
+  sample's trend alone .77-.79, MAL's mean .65), the personal prediction
+  does not (.55-.59) - and among the rated the prediction tells liked from
+  not liked better than the learned order (.745-.80 against .64-.67). That
+  is why the prediction has under 1 % of the orders' gain: not a weak or
+  badly calibrated model, a different question. Adding it back trades
+  finds for landings at every weight (like50 +.011 to +.029, hit@10 -.003
+  to -.011). `experiments/exp_dump.py` writes a tab's candidates per query
+  with features and outcomes, `exp_objective.py` refits order variants
+  from them in minutes on a laptop: further inputs (how well the model
+  knows the user, popularity at the cutoff, age in days, tags, studio,
+  staff, Plan to Watch counts), cleaner labels, Plan to Watch as a label,
+  more trees or leaves, twice the training users, a second model for
+  "liked once watched" and a next-watch model all stay within .002 hit@10
+  once the age mix is held - the order is at what its inputs allow.
 
 Earlier, per-user-only results (before the population layer) follow.
 
@@ -665,6 +824,9 @@ folklore.
 | Synopsis embeddings, SVD columns | −0.05 to −0.15 at every alpha |
 | Two-tower retrieval with content features (`exp_twotower.py`, 2026-10-09) | recall@50 −.02 to −.03 and top-10 hits −.05 to −.10 vs production, alone or mixed in; helps only titles on no list |
 | Like-minded lists (user kNN on 13k lists, `exp_uknn.py`) | ρ −.005 to −.037 for the reference profile, −.002 to −.023 sampled; lists unchanged. Left in the errors: .10 on 25-entry lists, .03 on long ones; for the reference profile its neighbours point the wrong way (ρ −.24 with the later ratings) |
+| Relevance from what people *liked*, not what they listed (EASE on the entries rated at least the rater's mean; `exp_liked.py`, 2026-11-06) | in place of co-occurrence + EASE in the hand key: recall@50 −.005 / −.010, hit@10 +.017 / +.008 at 25 / 150 entries; half and half: +.007 / +.001 recall, +.025 / +.011 hit@10 - within noise from 150 entries on, not worth a second EASE in the population model |
+| The community's recommendation graph (MAL and AniList "if you liked X", log votes over the user's liked titles) as relevance (`exp_liked.py`) | in place of co-occurrence + EASE in the hand key: recall@50 −.029 / −.020, hit@10 −.037 / −.017 at 25 / 150 entries; worse mixed in too. It stays what it is good at: the "because you liked X" explanations |
+| Safe Bets' learned order trained within release-age groups, one query per `rank.AGE_EDGES` bucket (2026-11-07, `results_bench_2026-11-07.txt`) | read as a z-score per bucket, or with the hand key's own values per bucket (the learned order picks which title of an age, the key how many of each), at 0.5 / 0.75 / 1.0: the older liked titles +.014 to +.028, the new ones −.026 to −.037, so recall@50 −.005 to −.016 and hit@10 −.013 to −.054 at every size; Discover took the new hits Safe Bets left (hit@10 +.015 to +.029) and lost its older ones to it (−.004 to −.017). A shift between tabs, not a gain |
 | The Up Next sequel anchor in every prediction (`exp_seqall.py`) | sampled sequels RMSE 1.13 -> 1.04 at 400 entries, overall ρ +.003 at most; the reference profile −.012 to −.022 at every weight and carry-over (flat, the population's .68, its own): its sequel ratings sit near its mean whatever the first season got. Up Next keeps its own 50/50 rule |
 
 The pattern in all of them is sample size. At ~180 training rows, ridge's
@@ -860,9 +1022,19 @@ environment variable. The values that matter:
 | `disagreement_penalty` / `disagreement_scale` / `unfamiliar_genre_penalty` / `long_series_penalty` | 0.5 / resid / 0.3 / 0.3 | risk term in the order key (`exp_toplist.py`; the disagreement on each model's own spread, `results_model_fixes_2026-10-25.txt`) |
 | `acclaim_penalty` / `acclaim_evidence_e0` | 0.6 / 0.1 | evidence check: lift from acclaim alone, fading with co-rating evidence (`exp_toplist.py` round 7) |
 | `safe_bets_memory_cap` / `safe_bets_floor` | 0.15 / -99 (off) | Safe Bets guards |
-| `safe_bets_memory_mix` | 0.0 (0.5 in compose) | Safe Bets' share of the every-rating-equal model |
-| `order_ranker_weight` | 0.0 (0.5 in compose) | Safe Bets' learned order; needs `malrec ranker train` |
-| `discover_ranker_weight` / `gems_ranker_weight` / `ranker_age_balance` | 0.0 (0.75 / 0.5 in compose) / 1.0 | Discover's and Hidden Gems' own learned orders, trained on age-balanced labels (`results_agebalance_2026-10-25.txt`) |
+| `safe_bets_memory_mix` | 0.0 (0.5 in compose) | Safe Bets' share of the every-rating-equal model; off drifts long lists to the new season (2026-11-07) |
+| `order_ranker_weight` / `order_ranker_short` | 0.0 / 0 (0.5 / 40 in compose) | Safe Bets' learned order's share, all of it below `order_ranker_short` ratings (`ltr.mix_weight`); needs `malrec ranker train` |
+| `ranker_aired_only` / `ranker_time_features` / `ranker_signal_features` / `ranker_train_window_days` / `ranker_train_windows` / `ranker_long_fit` | off (`ranker_signal_features` safe_bets in compose) | how the learned orders train: aired titles only, popularity at the cutoff, the population model's parts apart (for the tabs it names), one cutoff for every training user (and how many windows of it), up to 2,000 trees stopped on NDCG@50; each measured on the benchmark (`results_bench_2026-11-07.txt`): the windows and the time features move titles to the new season and between tabs, the long fit costs Hidden Gems' top 10 |
+| `ranker_dislike_gain` | 0.25 | the learned orders' labels: a title the user went on to rate a point under their mean, or drop, ranks below one never rated (0 = both a 0, as until 2026-11-06) |
+| `passed_over_penalty` | 1.0 | points off, at most, for a title on screen on more than three days without a reaction (`surfaces.passed_over`) |
+| `known_penalty` | 0.0 | Safe Bets: points off per log10 step a title two or more years old sits inside MAL's 300 most popular (`surfaces.known_already`); no retraining, no fingerprint change |
+| `discover_novelty_weight` / `gems_novelty_weight` | 1.0 / 2.2 | the two tabs' discovery dials (rank.novelty in the rerank) |
+| `discover_gems_every` | 0 (3 in compose) | one discovery tab: every Nth slot of Discover from Hidden Gems' own list (`surfaces.interleave`, also on filtered reads), Hidden Gems then no tab of its own; 0 = two tabs |
+| `next_up_order` / `side_stories_order` | served / served (learned / fresh in compose) | how the continuation tabs are ordered (`surfaces.continuation_order`): by the prediction, the newest first, the two averaged by rank, or the prediction plus a fading point for a fresh title |
+| `ranker_skip_backlog` | 0 (off) | what a training user logged in bulk (`recsys/backlog.py`) is no label but a known title they did not watch next; against the honest future Hidden Gems' and Discover's top 10 up, Safe Bets' not, the reference profile down (-.022, `bt2_T`); left out entirely it was worse (`bt1_T`) - not taken (2026-11-09) |
+| `learning_since` | empty (2026-11-09 in compose) | in-app reactions count for `learn-weights` and the report's before/after from this day: set it when the lists change |
+| `discover_ranker_ips` | -1 (off) | Discover's own popularity correction of its learned order's labels; 0.5 traded hit@10 for lesser-known hits (`results_dials_2026-11-06.txt`) |
+| `discover_ranker_weight` / `gems_ranker_weight` / `ranker_age_balance` | 0.0 (0.75 / 1 in compose) / 1.0 | Discover's and Hidden Gems' own learned orders, trained on age-balanced labels (`results_agebalance_2026-10-25.txt`) |
 | `age_calibration` / `calibration_block` | 0 / 0 (1 / 20 in compose) | the three tabs held to the user's age mix, ordered within blocks of 20 (2026-10-13) |
 | `age_fresh_weight` | 0.5 | the aim's weight on titles at most a year old: a seasonal watcher's tabs lean toward the back catalogue, This Season lists the new (`results_fresh_2026-10-22.txt`); acts only with `age_calibration` > 0 |
 | `chosen_blend_min` / `blend_lam_min` / `blend_holdout` / `blend_criterion` | 300 / 0.3 / folds / corr | from this many ratings the personal share is chosen on five random fifths of the user's ratings by how well the mix orders them, never below 0.3 (`results_blendchoice_2026-10-22.txt`; `results_blendcrit_2026-10-25.txt`: on the newest fifth by squared error 28 % of long lists chose 0 without the floor, on five folds by correlation 5 %, rho +.0004) |

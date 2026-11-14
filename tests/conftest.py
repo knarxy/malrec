@@ -33,3 +33,17 @@ def _no_real_mail(monkeypatch):
     monkeypatch.setattr(settings(), "smtp_host", "")
     # nor do they depend on the server's test-phase auto-approval
     monkeypatch.setattr(settings(), "auto_approve_limit", 0)
+
+
+@pytest.fixture(autouse=True)
+def _code_defaults(monkeypatch):
+    """Tests start from the code's defaults, not from what compose switches
+    on: the lab container that runs them on the server (make dev-test)
+    inherits the API's environment. Tests that need one of these on set it
+    themselves."""
+    from malrec.config import settings
+    cfg = settings()
+    monkeypatch.setattr(cfg, "learning_since", "")
+    monkeypatch.setattr(cfg, "order_ranker_short", 0)
+    monkeypatch.setattr(cfg, "ranker_signal_features", "")
+    monkeypatch.setattr(cfg, "discover_gems_every", 0)

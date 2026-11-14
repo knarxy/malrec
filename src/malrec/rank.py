@@ -365,9 +365,11 @@ def rerank(cands: list[Candidate], novelty_weight: float | None = None,
            scale_novelty: bool = True,
            considered: list[Candidate] | None = None,
            profile: dict[str, float] | None = None,
-           ages: AgeMix | None = None) -> list[Candidate]:
+           ages: AgeMix | None = None,
+           adjust: dict[int, float] | None = None) -> list[Candidate]:
     """Collapse franchises, then trade predicted score against novelty and
-    genre balance.
+    genre balance. `adjust` adds points to some titles' keys for this list
+    only, without touching what is stored with them (surfaces.passed_over).
 
     With the user's genre `profile` the list is built by calibrated
     re-ranking (Steck, RecSys 2018): greedily, each step taking the title
@@ -388,8 +390,9 @@ def rerank(cands: list[Candidate], novelty_weight: float | None = None,
         from .recsys.scorer import novelty_scale
         nw *= novelty_scale(np.array([c.predicted for c in cands]), cfg.novelty_ref_sd)
 
+    adj = adjust or {}
     ordered = sorted(cands, key=lambda c: -(c.predicted + c.relevance + c.bonus
-                                            + nw * c.novelty))
+                                            + nw * c.novelty + adj.get(c.mal_id, 0.0)))
     seen_franchises: set[int] = set()
     genre_counts: Counter[str] = Counter()
     picked: list[Candidate] = []
@@ -400,7 +403,8 @@ def rerank(cands: list[Candidate], novelty_weight: float | None = None,
         genres = set(c.row.get("mal_genres") or [])
         # marginal penalty for a genre mix already well represented above
         overlap = (sum(genre_counts[g] for g in genres) / len(genres)) if genres else 0.0
-        c.final = c.predicted + c.relevance + c.bonus + nw * c.novelty - dw * overlap
+        c.final = (c.predicted + c.relevance + c.bonus + nw * c.novelty - dw * overlap
+                   + adj.get(c.mal_id, 0.0))
         picked.append(c)
         seen_franchises.add(c.franchise_id)
         for g in genres:
@@ -413,7 +417,7 @@ def rerank(cands: list[Candidate], novelty_weight: float | None = None,
     lam = settings().genre_calibration
     if profile and lam > 0 and picked:
         for c in picked:                # the plain key, without the overlap penalty
-            c.final = c.predicted + c.relevance + c.bonus + nw * c.novelty
+            c.final = c.predicted + c.relevance + c.bonus + nw * c.novelty + adj.get(c.mal_id, 0.0)
         aim = age_aim(ages, settings().age_fresh_weight) if ages is not None else None
         return calibrated(picked, profile, lam, limit, aim, settings().age_calibration)
     picked.sort(key=lambda c: -c.final)

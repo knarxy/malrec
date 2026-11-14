@@ -22,12 +22,24 @@ code, so a difference between two runs can only come from a code change:
             eligible_candidates allows (not on the list at the cutoff, main
             format, not NSFW, >= 2000 scorers, aired, prerequisites
             completed), side stories, recaps and Up Next's continuations left
-            out (recsys/pool.py). Entries added after the cutoff stay in it:
+            out (recsys/pool.py), and since 2026-11-06 every sequel and the
+            film retellings of what the user started (surfaces.known_story_ids).
+            Entries added after the cutoff stay in it:
             a title dropped later is a miss the top 10 can show (bad10).
 
-Groups: held-out users given 25 / 150 / 400 of their older list entries
-(newest 20 % of their ratings are the future), and the reference profile
-(settings.malrec_user) over 8 temporal splits.
+Groups: held-out users given 25 / 150 / 400 of their list entries before
+the cutoff, and the reference profile (settings.malrec_user) over 8
+temporal splits. Candidates, and the liked titles to find, are those that
+had begun airing by the cutoff (AIRED_ONLY).
+
+The cutoff is one for everyone (ASOF, --asof DAYS before the snapshot, 182
+by default since 2026-11-08): the population model, the stacker, the
+learned orders and MAL's member and scorer counts (as_of_popularity) know
+only what came before it, and a held-out user's ratings after it are the
+future - as production stands at any moment. --asof 0 splits each user
+instead (the newest 20 % of their ratings the future), which put the median
+user's cutoff 3.9 years before the snapshot, with today's popularity, score
+and co-watching. Runs compare only with runs at the same cutoff.
 
 Metrics, per user (paired between runs):
   rho / rmse   rank correlation and error of the shown score on the future
@@ -40,16 +52,34 @@ Metrics, per user (paired between runs):
   hit10        share of the top 10 they went on to like
   bad10        share of the top 10 they rated a point under their mean or
                dropped
+  like50       of the top 50 titles the user went on to rate or drop, the
+               share they liked: how often a pick lands once it is watched,
+               which recall cannot tell from how often it is watched at all
   r50new / r50old
                r50 for the liked titles at most a year old at the cutoff and
                for the older ones (described: recall alone rewards a list
                for drifting to the new season)
+  any_r50 / any_r50new / any_r50old
+               r50 of the three tabs' first 50 together: unchanged when a
+               title only moves from one tab to another (described)
   disc_* / gems_*
                the same four for the Discover and Hidden Gems lists (Discover
                without the Safe Bets list, as production builds it; Hidden Gems
                from its pool rule, recsys/popularity.py gems_popularity)
+  hit10p / r50p (and disc_, gems_, any_)
+               hit10 and r50 on the liked titles that are not this season's
+               or the last one's (SEASON_DAYS): what a list finds beyond
+               what the This Season tab shows anyway (described)
+  q50 (and disc_, gems_, any_)
+               share of the titles the user went on to put on Plan to Watch
+               in the first 50: wanted, whatever became of them (described)
 and per group: overlap (mean Jaccard of two users' top 20 - lower is more
 personal) and pop# (median MAL popularity rank of the top 20).
+
+With --whole N a further group reads N held-out users on their whole list
+before the cutoff (WHOLE_USERS): how production meets a list. The sampled
+groups show the model a random 25 / 150 / 400 entries of a list and take
+the rest out of the candidates as known.
 
 The gate (audit 2026-10-23, P1-9): only the PRIMARY metrics of the sampled
 groups decide, as one family of paired tests with Holm's correction at
@@ -61,7 +91,10 @@ or any change of a metric that is only described; otherwise "noise" (or
 on more splits than it wins, fails the run (exit 1). Each tab's recall of
 the older liked titles (r50old) is in the family too: recall alone rewards
 a list for drifting to the new season - a learned order at weight 0.75
-passed every other primary metric that way (2026-10-25).
+passed every other primary metric that way (2026-10-25). Discover is gated
+on its IPS recall instead of its plain recall (2026-11-06): it is the tab
+for what a user would like but not come across on their own, and plain
+recall counts a hit on the season's most popular show like a find.
 
   python -m experiments.bench --snapshot        freeze the data (once)
   python -m experiments.bench                   run, compare with baseline.json
@@ -82,19 +115,20 @@ import sys
 import time
 from collections.abc import Mapping
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
 from malrec import rank
 from malrec.config import settings
 from malrec.eval import spearman
-from malrec.recsys import ltr, popularity
+from malrec.recsys import backlog, ltr, next_order, popularity
 from malrec.recsys import pool as discovery_pool
 from malrec.recsys.cf import CFParams, PopulationModel
 from malrec.recsys.hybrid import fit_stacker, fit_user, split_user
 from malrec.recsys.scorer import HybridScorer
 from malrec.recsys.service import blend_mode, blend_opts
-from malrec.surfaces import AGED, SPECS
+from malrec.surfaces import AGED, SPECS, known_already
 
 HERE = Path(__file__).resolve().parent / "bench"
 DATA = HERE / "data"
@@ -110,15 +144,48 @@ LIMIT = 60
 STATUS = ("watching", "completed", "on_hold", "dropped", "plan_to_watch")
 # what the gate decides on (per sampled group): the shown score's order, and
 # each tab's recall and top-10 hits, plus Safe Bets' misses
-PRIMARY = ("rho", "r50", "hit10", "bad10", "disc_r50", "disc_hit10", "gems_r50", "gems_hit10",
+# - and since 2026-11-06 Discover by its purpose: the liked titles it finds
+# weighted by how few lists they are on (disc_ips50), not plain recall,
+# which rewards a list for drifting to the popular titles Safe Bets is for
+PRIMARY = ("rho", "r50", "hit10", "bad10", "disc_ips50", "disc_hit10", "gems_r50", "gems_hit10",
            "r50old", "disc_r50old", "gems_r50old")
 ALPHA = 0.05
+# Candidates and the likes to find are the titles that had begun airing by a
+# user's cutoff, as a tab could only show those then (since 2026-11-07; before,
+# 41 % of the liked future titles had not aired at the cutoff - 73 % of the
+# new ones - and still counted, with the popularity they reached later).
+AIRED_ONLY = True
+ASOF_DAYS: int | None = None        # --asof (0 / None: each user's own split)
+# At one cutoff, what users went on to watch leaves out what they logged in
+# bulk (recsys/backlog.py: undated, on a day with this many of their entries):
+# seen long ago, logged later, so no find. 0: everything rated after it counts.
+BACKLOG_EVAL = backlog.BACKLOG_DAY
+ASOF: dt.datetime | None = None     # the global cutoff it gives (run)
+# A further group at one cutoff (--whole N): held-out users on their whole
+# list before it, from WHOLE_MIN entries - how production meets a list. The
+# sampled groups show the model a random 25 / 150 / 400 entries of lists that
+# are mostly longer and take the rest out of the candidates as known; every
+# app account's list has more than 60 ratings, the median about 500
+# (2026-11-12), and nothing is known about a title but what the list says.
+WHOLE_USERS = 0
+WHOLE_MIN = 60
+WHOLE = "whole lists"
 HIGHER = {"rho": True, "rmse": False, "r50": True, "ips50": True, "hit10": True,
           "bad10": False, "agegap": False, "disc_r50": True, "disc_ips50": True,
           "disc_hit10": True, "disc_bad10": False, "disc_agegap": False, "gems_r50": True,
           "gems_ips50": True, "gems_hit10": True, "gems_bad10": False, "gems_agegap": False,
           "r50new": True, "r50old": True, "disc_r50new": True, "disc_r50old": True,
-          "gems_r50new": True, "gems_r50old": True}
+          "gems_r50new": True, "gems_r50old": True, "like50": True, "disc_like50": True,
+          "gems_like50": True, "any_r50": True, "any_r50new": True, "any_r50old": True,
+          "any2_r50": True,
+          # the titles the user went on to put on Plan to Watch, in a tab's first 50
+          "q50": True, "disc_q50": True, "gems_q50": True, "any_q50": True,
+          # hits and recall beyond what is airing (SEASON_DAYS): not This Season's titles
+          "hit10p": True, "r50p": True, "disc_hit10p": True, "disc_r50p": True,
+          "gems_hit10p": True, "gems_r50p": True, "any_r50p": True,
+          # Up Next and Side Stories as served (described)
+          "un_r5": True, "un_r10": True, "un_mrr": True, "un_lr5": True, "un_cover": True,
+          "ss_r5": True, "ss_r10": True, "ss_mrr": True, "ss_lr5": True, "ss_cover": True}
 CFG = settings()
 
 
@@ -196,6 +263,12 @@ class Entries(Mapping):
     def __len__(self) -> int:
         return len(self._span)
 
+    def before(self, t: float) -> Entries:
+        """The entries dated before epoch time `t`."""
+        keep = self.at < t
+        return Entries(self.user[keep], self.mal_id[keep], self.score[keep],
+                       self.status[keep], self.at[keep])
+
     def users_with_scored(self, n: int) -> list[int]:
         """Users with at least `n` scores, sorted."""
         return sorted(u for u, k in self._n_scored.items() if k >= n)
@@ -241,6 +314,8 @@ GROUPS = ""
 SNAP_DAY = dt.date(2026, 10, 10)
 GEM_RANKS: dict[int, int] = {}            # the age-fair rank, for the tail metric
 GEM_BARS: list[float] = [0.0, 0.0]          # popularity.bars, for the pool rule
+# set by run(): when the population model's lists watched each title (ltr.Activity)
+ACTIVITY: ltr.Activity | None = None
 
 
 def popularity_columns(store, day: dt.date) -> None:
@@ -258,6 +333,48 @@ def popularity_columns(store, day: dt.date) -> None:
     GEM_RANKS.update(popularity.grown_ranks(
         ((r["mal_id"], r["mal_num_list_users"], r["start_date"]) for r in rows), day))
     GEM_BARS[:] = popularity.bars(r["mal_num_list_users"] for r in rows)
+
+
+AS_OF_PRIOR = 5.0     # pseudo-entries at the sample's overall share
+
+
+def as_of_popularity(store, entries, t: dt.datetime) -> None:
+    """MAL's member and scorer counts and popularity rank as they stood at
+    `t` (ASOF), estimated from the sample: today's count times the share of
+    the title's sample entries (not merely planned) dated before `t`, pulled
+    toward the sample's overall share by AS_OF_PRIOR. MAL keeps no history;
+    its mean score stays today's."""
+    real = entries.status != STATUS.index("plan_to_watch")
+    ids = entries.mal_id[real].astype(np.int64)
+    early = entries.at[real] < t.timestamp()
+    n = np.bincount(ids)
+    nb = np.bincount(ids[early], minlength=len(n))
+    overall = float(early.mean())
+    for m, r in store.rows.items():
+        k, kb = (int(n[m]), int(nb[m])) if m < len(n) else (0, 0)
+        f = (kb + AS_OF_PRIOR * overall) / (k + AS_OF_PRIOR)
+        for col in ("members", "mal_num_scoring_users"):
+            if r.get(col):
+                r[col] = max(1, round(r[col] * f))
+    by_members = sorted((m for m, r in store.rows.items() if r.get("members")),
+                        key=lambda m: -store.rows[m]["members"])
+    for rank_, m in enumerate(by_members, 1):
+        store.rows[m]["mal_popularity"] = rank_
+    rows = [(m, r["members"], r.get("start_date")) for m, r in store.rows.items()
+            if r.get("members")]
+    GEM_RANKS.clear()
+    GEM_RANKS.update(popularity.grown_ranks(rows, t.date()))
+    GEM_BARS[:] = popularity.bars(r[1] for r in rows)
+
+
+def retellings() -> list[tuple[int, int]]:
+    """(film / OVA / special, the title it is another version of), as
+    surfaces.RETOLD_SQL reads them."""
+    from malrec.db import query
+    return [(r["src"], r["dst"]) for r in query(
+        "SELECT DISTINCT r.src, r.dst FROM relation r JOIN anime a ON a.mal_id = r.src"
+        " WHERE r.relation_type = 'alternative_version'"
+        " AND a.media_type IN ('movie', 'special', 'tv_special', 'ova')")]
 
 
 def gem(row) -> bool:
@@ -297,7 +414,8 @@ def code_hash() -> str:
 def population(entries, store, A, B, cache: bool = True, drop: frozenset[int] = frozenset()):
     """The population model and stacker on users A / B; `drop` titles are
     left out of everything (an experiment's hidden titles; then no cache)."""
-    path = DATA / f"pop-{code_hash()}.pkl"
+    stem = f"popT{ASOF.date()}-" if ASOF is not None else "pop-"
+    path = DATA / f"{stem}{code_hash()}.pkl"
     cache = cache and not drop
     if cache and path.exists():
         with open(path, "rb") as f:
@@ -317,7 +435,7 @@ def population(entries, store, A, B, cache: bool = True, drop: frozenset[int] = 
                                     and e["mal_id"] not in drop] for u in B},
                           store, seed=SEED)
     if cache:
-        for old in DATA.glob("pop-*.pkl"):
+        for old in DATA.glob(f"{stem}*.pkl"):
             old.unlink()
         with open(path, "wb") as f:
             pickle.dump((pop, stacker), f)
@@ -347,31 +465,68 @@ RANKERS: dict[str, ltr.OrderRanker] = {}
 PROP: np.ndarray = np.zeros(0)
 
 
-def order_ranker(entries, store, pop, stacker, B, pool, surface: str = "safe_bets",
-                 taken_pool: list[int] | None = None, relations=None,
-                 taken_ranker: ltr.OrderRanker | None = None) -> tuple[ltr.OrderRanker, str]:
-    """A tab's learned order for the benchmark's population model, on its
-    stacker users - as `malrec ranker train` does for the live one. Cached
-    with the population model's hash, recsys/ltr.py's, rank.py's,
-    recsys/pool.py's, the tab and the ranking settings' (ltr.fingerprint);
-    the newest six are kept."""
+def ranker_path(pool, surface: str):
+    """Where a tab's learned order for this population model is cached: keyed
+    with recsys/ltr.py's, rank.py's and recsys/pool.py's code, the tab, its
+    pool and the ranking settings (ltr.fingerprint)."""
     pool_key = (f"{CFG.gems_popularity}:{len(pool)}".encode()   # the shipped rule keeps old keys
-                if surface == "hidden_gems" and CFG.gems_popularity != "rank" else b"")
+                if surface == "hidden_gems" and CFG.gems_popularity != "rank"
+                else f"n{len(pool)}".encode())
     h = hashlib.sha256((SRC / "recsys/ltr.py").read_bytes() + (SRC / "rank.py").read_bytes()
                        + (SRC / "recsys/pool.py").read_bytes()
                        + str(CFG.ranker_train_as_served).encode()
                        + ltr.fingerprint().encode() + surface.encode()
-                       + ",".join(ltr.FEATURES).encode() + pool_key).hexdigest()[:8]
-    path = DATA / f"ltr-{code_hash()}-{h}.pkl"
-    if path.exists():
-        path.touch()
-        return ltr.OrderRanker.loads(path.read_bytes()), "cached"
-    r = ltr.train(pop, stacker, store, pool, {u: entries[u] for u in B}, surface=surface,
-                  taken_pool=taken_pool, relations=relations, taken_ranker=taken_ranker)
-    path.write_bytes(r.dumps())
-    for old in sorted(DATA.glob("ltr-*.pkl"), key=lambda f: f.stat().st_mtime)[:-6]:
+                       + ",".join(ltr.feature_names(surface)).encode() + pool_key
+                       + (f"asof{ASOF.date()}".encode() if ASOF is not None else b"")
+                       ).hexdigest()[:8]
+    return DATA / f"ltr-{code_hash()}-{h}.pkl"
+
+
+def order_rankers(entries, store, pop, stacker, B, tabs: dict, relations=None
+                  ) -> tuple[dict[str, ltr.OrderRanker], dict[str, str]]:
+    """The tabs' learned orders (tab -> its pool and, for Discover, Safe
+    Bets') for the benchmark's population model, on its stacker users - as
+    `malrec ranker train` does for the live one; cached (ranker_path), the
+    newest 15 kept. The missing ones learn in one pass (ltr.train_tabs); as
+    served (`relations`) one at a time, as Discover's queries then read Safe
+    Bets' ranker."""
+    out, how, todo = {}, {}, {}
+    for tab, (pool, taken) in tabs.items():
+        path = ranker_path(pool, tab)
+        if path.exists():
+            path.touch()
+            out[tab], how[tab] = ltr.OrderRanker.loads(path.read_bytes()), "cached"
+        else:
+            todo[tab] = (pool, taken)
+    lists = {u: entries[u] for u in B}
+    started = {m: r["start_date"] for m, r in store.rows.items() if r.get("start_date")}
+    # ranker_train_window_days: every training query at one moment, before the cutoff
+    windows = ltr.train_windows(ASOF or dt.datetime.fromtimestamp(float(entries.at.max()) + 1,
+                                                                  dt.UTC))
+    if relations is None:
+        trained = (ltr.train_tabs(pop, stacker, store, todo, lists, started=started,
+                                  activity=ACTIVITY, windows=windows) if todo else {})
+    else:
+        trained = {}
+        for tab, (pool, taken) in todo.items():
+            trained[tab] = ltr.train(pop, stacker, store, pool, lists, surface=tab,
+                                     taken_pool=taken, relations=relations,
+                                     taken_ranker=(out | trained).get("safe_bets")
+                                     if tab == "discover" else None, started=started,
+                                     activity=ACTIVITY, windows=windows)
+    for tab, r in trained.items():
+        ranker_path(tabs[tab][0], tab).write_bytes(r.dumps())
+        out[tab], how[tab] = r, "trained"
+    for old in sorted(DATA.glob("ltr-*.pkl"), key=lambda f: f.stat().st_mtime)[:-15]:
         old.unlink()
-    return r, "trained"
+    return out, how
+
+
+def order_ranker(entries, store, pop, stacker, B, pool, surface: str = "safe_bets",
+                 taken_pool: list[int] | None = None) -> tuple[ltr.OrderRanker, str]:
+    """One tab's learned order (order_rankers), for the experiment scripts."""
+    found, how = order_rankers(entries, store, pop, stacker, B, {surface: (pool, taken_pool)})
+    return found[surface], how[surface]
 
 
 def make_scorer(pop, stacker, store, sc, im, li, calibration, scorer_cls=HybridScorer,
@@ -411,10 +566,11 @@ def ranked(scorer, rows, li, familiar, store, surface: str = "safe_bets",
         rows = [r for r in rows if r["mal_id"] not in taken]
     ranker = RANKERS.get(surface)
     learned = (ltr.RankContext(ranker, familiar, profile_of(li, store), len(scorer._scores),
-                               getattr(CFG, ltr.SURFACES[surface]),
+                               ltr.mix_weight(surface, len(scorer._scores)),
                                ltr.user_taste(history or [], store),
                                ltr.age_taste(history or [], store, ref_year)
-                               if ref_year is not None else None)
+                               if ref_year is not None else None, ACTIVITY,
+                               cutoff.timestamp() if cutoff is not None else None)
                if ranker is not None else None)
     ages = (rank.age_mix(history or [], year_of(store), ref_year)
             if ref_year is not None and surface in AGED else None)
@@ -430,8 +586,12 @@ def ranked(scorer, rows, li, familiar, store, surface: str = "safe_bets",
     if surface == "safe_bets" and floor > -10:
         mean_shown = float(scorer.calibrate(np.array([scorer.baseline]))[0])
         pool = [c for c in pool if c.predicted >= mean_shown + floor]
+    # Safe Bets' "known already" term (config.known_penalty), as surfaces applies it
+    known = (known_already(((c.mal_id, c.row.get("mal_popularity"), c.row.get("season_year"))
+                            for c in pool), pool[0].personal_share, ref_year)
+             if surface == "safe_bets" and pool and ref_year is not None else None)
     top = rank.rerank(pool, spec.novelty, spec.diversity_weight, LIMIT,
-                      considered=[], profile=profile_of(li, store), ages=ages)
+                      considered=[], profile=profile_of(li, store), ages=ages, adjust=known)
     return pool, top
 
 
@@ -469,11 +629,12 @@ def age_metrics(top: list[int], ages, prefix: str = "") -> dict:
             f"{prefix}old20": float(np.mean([x >= 2 for x in b]))}
 
 
-def age_recall(top: list[int], liked: set[int], store, ref_year: int, prefix: str = "") -> dict:
-    """recall@50 apart for the liked titles at most a year old at the cutoff
-    (r50new, rank.AGE_EDGES' first bucket) and the older ones (r50old): what
-    people rate next is mostly what just aired, so recall alone rewards a
-    list for drifting to the new season."""
+def age_recall(top: list[int], liked: set[int], store, ref_year: int, prefix: str = "",
+               n: int = 50) -> dict:
+    """recall@50 (the first `n`) apart for the liked titles at most a year old
+    at the cutoff (r50new, rank.AGE_EDGES' first bucket) and the older ones
+    (r50old): what people rate next is mostly what just aired, so recall
+    alone rewards a list for drifting to the new season."""
     def bucket(m: int) -> int | None:
         y = (store.rows.get(m) or {}).get("season_year")
         return None if y is None else rank.age_bucket(ref_year - y)
@@ -481,7 +642,34 @@ def age_recall(top: list[int], liked: set[int], store, ref_year: int, prefix: st
     for name, part in (("new", {x for x in liked if bucket(x) == 0}),
                        ("old", {x for x in liked if (bucket(x) or 0) >= 1})):
         if len(part) >= 2:
-            out[f"{prefix}r50{name}"] = len(set(top[:50]) & part) / len(part)
+            out[f"{prefix}r50{name}"] = len(set(top[:n]) & part) / len(part)
+    return out
+
+
+# A title that began airing at most this many days before the cutoff is this
+# season's or the last one's: what the This Season tab lists, which the
+# benchmark does not build. A third of the liked titles the discovery tabs
+# find are such (2026-11-12), and an order learned at the cutoff finds more
+# of them and fewer of the rest - a move between tabs the union of the three
+# (any_r50) cannot see.
+SEASON_DAYS = 120
+
+
+def past_season(store, liked: set[int], day: dt.date) -> set[int]:
+    """The liked titles that are not this season's (SEASON_DAYS)."""
+    def airing(m: int) -> bool:
+        start = (store.rows.get(m) or {}).get("start_date")
+        return start is not None and (day - start).days <= SEASON_DAYS
+    return {m for m in liked if not airing(m)}
+
+
+def past_metrics(top: list[int], past: set[int], prefix: str) -> dict:
+    """hit@10 and recall@50 on the liked titles beyond this season (described)."""
+    out = {}
+    if len(top) >= 10:
+        out[f"{prefix}hit10p"] = len(set(top[:10]) & past) / 10
+    if len(past) >= 3:
+        out[f"{prefix}r50p"] = len(set(top[:50]) & past) / len(past)
     return out
 
 
@@ -500,20 +688,32 @@ DMIX_EVERY = (2, 3, 5)
 
 def interleave(main: list[int], extra: list[int], skip: set[int], every: int,
                limit: int = 60) -> list[int]:
-    """`main` with every `every`-th slot taken by the next of `extra`; nothing
-    from `skip`, nothing twice."""
-    out: list[int] = []
-    used = set(skip)
-    a, b = iter(main), iter(extra)
-    while len(out) < limit:
-        src = (b, a) if (len(out) + 1) % every == 0 else (a, b)
-        nxt = next((x for x in src[0] if x not in used), None)
-        if nxt is None:
-            nxt = next((x for x in src[1] if x not in used), None)
-        if nxt is None:
-            break
-        out.append(nxt)
-        used.add(nxt)
+    """surfaces.interleave on title ids: `main` with every `every`-th slot
+    taken by the next of `extra`; nothing from `skip`, nothing twice."""
+    from malrec.surfaces import interleave as shown
+    return shown(main, extra, skip, every, limit)
+
+
+HEADROOM = ((50, "h50"), (200, "h200"), (600, "h600"))
+
+
+def headroom(scored: list, eligible: set[int], liked: set[int], prefix: str) -> dict:
+    """Where the liked titles sit in a tab's scored pool (best first, before
+    the rerank; the key's top 600, score_candidates): the share in its first
+    50, at 51-200 and 201-600, eligible for the tab but further down (hdeep:
+    past the shortlist the learned order sorts), and not eligible at all
+    (hout: kept out by the pool's rules or shown by another tab). What a
+    better order, a longer shortlist or another pool could still reach."""
+    if len(liked) < 3:
+        return {}
+    pos = {c.mal_id: k for k, c in enumerate(scored)}
+    out, lo = {}, 0
+    for hi, name in HEADROOM:
+        out[f"{prefix}{name}"] = sum(1 for x in liked if lo <= pos.get(x, -1) < hi) / len(liked)
+        lo = hi
+    out[f"{prefix}hdeep"] = sum(1 for x in liked if (x in eligible and x not in pos)
+                                or pos.get(x, -1) >= lo) / len(liked)
+    out[f"{prefix}hout"] = sum(1 for x in liked if x not in eligible) / len(liked)
     return out
 
 
@@ -526,6 +726,159 @@ def list_metrics(top: list[int], liked: set[int], disliked: set[int], prefix: st
     if len(top) >= 10:
         out[f"{prefix}hit10"] = len(set(top[:10]) & liked) / 10
         out[f"{prefix}bad10"] = len(set(top[:10]) & disliked) / 10
+    return out
+
+
+# Up Next and Side Stories (surfaces._continuations), offline: the order as
+# served and the others measured beside it, each the prefix of its metrics
+def continuation_relations() -> list[tuple[int, int, str]]:
+    """Every sequel, side story and prequel link, as NEXT_UP_SQL and
+    prerequisites() read them."""
+    from malrec.db import query
+    return [(r["src"], r["dst"], r["relation_type"]) for r in query(
+        "SELECT src, dst, relation_type FROM relation"
+        " WHERE relation_type IN ('sequel', 'side_story', 'prequel')")]
+
+
+def sequel_deltas_of(past, users, pairs: dict[int, set[int]], main: set[int]) -> dict:
+    """surfaces.sequel_deltas on `users`' ratings in `past`: per (main-format
+    prequel, its main-format sequel) the sum and count of sequel minus
+    prequel scores, and the mean over all of them."""
+    us, ms, ss = past.columns(users)
+    cut = np.flatnonzero(np.diff(us)) + 1
+    tot: dict[tuple[int, int], tuple[float, int]] = {}
+    for a, b in zip(np.r_[0, cut], np.r_[cut, len(us)]):
+        sc = {int(m): float(x) for m, x in zip(ms[a:b], ss[a:b]) if x > 0}
+        for p, sp in sc.items():
+            if p not in main:
+                continue
+            for q in pairs.get(p, ()):
+                if q in sc:
+                    t, n = tot.get((p, q), (0.0, 0))
+                    tot[(p, q)] = (t + sc[q] - sp, n + 1)
+    n = sum(v[1] for v in tot.values()) or 1
+    return {"pairs": tot, "global": sum(v[0] for v in tot.values()) / n}
+
+
+def continuation_candidates(scorer, offer: dict, familiar, store, deltas: dict | None
+                            ) -> list[dict]:
+    """The offer (pool.continuations) scored as surfaces._continuations
+    does - the model's prediction, for Up Next (`deltas`) half of it "your
+    score for the prequel plus how raters move to the sequel" - each as
+    next_order.candidate describes it."""
+    if not offer:
+        return []
+    real = rank.familiar_genres
+    rank.familiar_genres = lambda _uid: familiar
+    try:
+        cs = rank.score_candidates(None, scorer, [row_of(store, m) for m in offer],
+                                   shortlist=len(offer), enrich=False)
+    finally:
+        rank.familiar_genres = real
+    return [next_order.candidate(c.mal_id, offer, c.predicted, store.rows[c.mal_id], deltas)
+            for c in cs]
+
+
+def one_per_franchise(xs: list[dict]) -> list[int]:
+    """The first of each franchise, at most LIMIT (surfaces._continuations)."""
+    seen, out = set(), []
+    for c in xs:
+        if c["franchise"] not in seen:
+            seen.add(c["franchise"])
+            out.append(c["mal_id"])
+    return out[:LIMIT]
+
+
+# Up Next's learned orders (recsys/next_order.py), by metric prefix: set by
+# run() when they could be trained - unl_ every feature, unk_ without MAL's
+# score (the snapshot's, months after the cutoff for a fresh title)
+NEXT_ORDER: dict[str, next_order.NextOrder] = {}
+NEXT_VERSION = 2      # the training below; a change of it retrains
+NEXT_DROPS = {"unl": (), "unk": ("mal_mean",)}
+
+
+def next_order_ranker(past, store, pop, stacker, B, pairs, chain, deltas, cutoff
+                      ) -> dict[str, next_order.NextOrder]:
+    """Up Next's learned orders (NEXT_DROPS), trained as `malrec ranker
+    train` does (next_order.queries) on the stacker users `B` at two moments
+    before the cutoff: what they were offered then (pool.continuations),
+    what of it they began in the half year after, and liked. Cached per code
+    and cutoff."""
+    h = hashlib.sha256((SRC / "recsys/next_order.py").read_bytes()
+                       + (SRC / "recsys/pool.py").read_bytes()
+                       + f"{NEXT_VERSION}:{cutoff.date()}:{len(B)}".encode()).hexdigest()[:8]
+    path = DATA / f"next-{code_hash()}-{h}.pkl"
+    if path.exists():
+        return pickle.loads(path.read_bytes())
+
+    def scorer_of(hist, w0):
+        sc, im, li = examples(hist, w0)
+        return make_scorer(pop, stacker, store, sc, im, li, (1.0, 0.0)) if len(sc) >= 5 else None
+    Xs, ys, us = next_order.queries(
+        {u: past[u] for u in B}, cutoff,
+        lambda hist, listed, day: discovery_pool.continuations(hist, listed, day, store.rows,
+                                                               pairs, chain),
+        scorer_of,
+        lambda scorer, offer, fam: continuation_candidates(scorer, offer, fam, store, deltas),
+        lambda hist: {g for e in hist for g in ((store.rows.get(e["mal_id"]) or {})
+                                                .get("mal_genres") or [])})
+    if len(ys) < 50:
+        print(f"  Up Next's learned order: {len(ys)} queries, too few to train", flush=True)
+        return {}
+    out = {k: next_order.fit(Xs, ys, us, drop=drop) for k, drop in NEXT_DROPS.items()}
+    for k, r in out.items():
+        print(f"  Up Next's learned order ({k}): {r.meta}", flush=True)
+    path.write_bytes(pickle.dumps(out))
+    return out
+
+
+def continuation_orders(cands: list[dict], prefix: str, day: int = 0) -> dict[str, list[int]]:
+    """One user's continuations in each order measured, one per franchise,
+    at most LIMIT: as served (`prefix`: config.next_up_order or
+    side_stories_order, surfaces.continuation_order), by the prediction (s),
+    the model alone (m, Up Next only), the most recently finished prequel
+    first (r), the most popular (p), the newest (n), served and recent
+    averaged by rank (x), the prediction and the newest averaged by rank (b),
+    and the prediction plus a point for a title that began airing on the
+    cutoff, fading over a year (w; `day`: the cutoff's ordinal)."""
+    from malrec.surfaces import continuation_order
+    collapse = one_per_franchise
+    final = [c["final"] for c in cands]
+    start = [dt.date.fromordinal(c["start"]) if c["start"] else None for c in cands]
+    today = dt.date.fromordinal(day) if day else SNAP_DAY
+
+    def rule(name):
+        return [cands[k] for k in continuation_order(final, start, name, today)]
+    shipped = CFG.next_up_order if prefix == "un" else CFG.side_stories_order
+    # "learned" is measured beside (evaluate, NEXT_ORDER); its fallback here
+    shipped = "fresh" if shipped == "learned" else shipped
+    served = rule("served")
+    recent = sorted(cands, key=lambda c: (-c["at"], -c["final"]))
+    rs = {c["mal_id"]: k for k, c in enumerate(served)}
+    rr = {c["mal_id"]: k for k, c in enumerate(recent)}
+    orders = {prefix: rule(shipped), prefix + "s": served, prefix + "r": recent,
+              prefix + "p": sorted(cands, key=lambda c: (-c["members"], -c["final"])),
+              prefix + "n": rule("newest"),
+              prefix + "x": sorted(cands, key=lambda c: (rs[c["mal_id"]] + rr[c["mal_id"]],
+                                                         -c["final"])),
+              prefix + "b": rule("blend"), prefix + "w": rule("fresh")}
+    if prefix == "un":
+        orders["unm"] = sorted(cands, key=lambda c: -c["model"])
+    return {k: collapse(v) for k, v in orders.items()}
+
+
+def next_metrics(order: list[int], began: set[int], liked: set[int], prefix: str) -> dict:
+    """Of the continuations the user began after the cutoff (any status but
+    planned), the share in the first 5 and 10 and the first one's reciprocal
+    rank; of the ones they liked, the share in the first 5."""
+    out = {}
+    cand = set(order)
+    if b := began & cand:
+        out[f"{prefix}_r5"] = len(set(order[:5]) & b) / len(b)
+        out[f"{prefix}_r10"] = len(set(order[:10]) & b) / len(b)
+        out[f"{prefix}_mrr"] = 1.0 / (1 + min(order.index(m) for m in b))
+    if lk := liked & cand:
+        out[f"{prefix}_lr5"] = len(set(order[:5]) & lk) / len(lk)
     return out
 
 
@@ -555,6 +908,22 @@ def eligible(store, derived, min_scorers: int | None = None):
             and r.get("status") != "not_yet_aired" and m not in derived]
 
 
+def activity_of(entries, users) -> ltr.Activity:
+    """ltr.Activity of these users' entries (not merely planned), as
+    ltr.sample_activity reads the live sample."""
+    idx = np.concatenate([np.arange(*entries._span[u]) for u in users if u in entries._span])
+    keep = idx[entries.status[idx] != STATUS.index("plan_to_watch")]
+    return ltr.Activity(entries.mal_id[keep], entries.at[keep])
+
+
+def later(store, m: int, day: dt.date) -> bool:
+    """Whether a title is known to have begun airing after `day`."""
+    r = store.rows.get(m) or {}
+    if r.get("start_date") is None and r.get("season_year") is None:
+        return False
+    return not ltr.aired_by(r.get("start_date"), r.get("season_year"), day)
+
+
 def row_of(store, m):
     r = store.rows[m]
     return {"mal_id": m, "title": r.get("title"), "franchise_id": r.get("franchise_id") or m,
@@ -564,59 +933,128 @@ def row_of(store, m):
 
 # -------------------------------------------------------------------- run --
 
-def run(max_eval: int) -> dict:
-    t0 = time.time()
+SETUP = ("entries", "static", "store", "derived", "past", "users", "A", "B", "C", "pop",
+         "stacker", "how", "pool_all", "gems_all", "rel", "sequels", "retells", "reach", "main",
+         "un_pairs", "ss_pairs", "follows", "cont_chain", "deltas")
+
+
+def setup(t0: float | None = None) -> SimpleNamespace:
+    """Everything a run needs before its first user (SETUP): the snapshot cut
+    at ASOF, the population model, the pools and relations, the learned
+    orders (RANKERS) - for run() and for the experiments that read the same
+    users the same way (exp_dump.py)."""
+    t0 = time.time() if t0 is None else t0
     entries, static = load_snapshot()
     store, derived = static["store"], static["derived"]
-    global GROUPS, SNAP_DAY
+    global GROUPS, SNAP_DAY, ASOF
     GROUPS = groupings(store)
     SNAP_DAY = dt.datetime.fromisoformat(static["created"]).date()
     popularity_columns(store, SNAP_DAY)
+    ASOF = (dt.datetime.fromisoformat(static["created"]) - dt.timedelta(days=ASOF_DAYS)
+            if ASOF_DAYS else None)
+    past = entries                      # what the models learn from
+    if ASOF is not None:
+        past = entries.before(ASOF.timestamp())
+        as_of_popularity(store, entries, ASOF)
     rng = np.random.default_rng(SEED)
     users = entries.users_with_scored(15)
     rng.shuffle(users)
     nA, nB = int(len(users) * 0.72), int(len(users) * 0.13)
     A, B, C = users[:nA], users[nA:nA + nB], users[nA + nB:]
-    (pop, stacker), how = population(entries, store, A, B)
+    (pop, stacker), how = population(past, store, A, B)
     pool_all = eligible(store, derived)
     gems_all = eligible(store, derived, SPECS["hidden_gems"].min_scorers)
     # like the series and franchises, from the live relation table
     rel = frozen("relations", lambda: discovery_pool.relations(
         {m for m, r in store.rows.items() if r.get("format_class") == "main"},
         set(pool_all) | set(gems_all)))
-    global PROP
-    _, ma, _ = entries.columns(A)
+    # what surfaces.known_story_ids keeps out of the three tabs: every sequel
+    # (a title with a main-format prequel chain) and the film retellings of a
+    # title the user has started
+    sequels = set(rel.chain)
+    retells: dict[int, set[int]] = {}
+    for src, dst in frozen("retellings", retellings):
+        retells.setdefault(dst, set()).add(src)
+    # the tabs show no sequel, so their learned orders do not learn from one
+    # (ltr.train_for_active)
+    pool_all = [m for m in pool_all if m not in sequels]
+    gems_all = [m for m in gems_all if m not in sequels]
+    reach = set(pool_all) | set(gems_all)
+    # Up Next's and Side Stories' offers (NEXT_UP_SQL): main-format sequels;
+    # side-format sequels and side stories of any format; their prerequisites
+    main = {m for m, r in store.rows.items() if r.get("format_class") == "main"}
+    pre: dict[int, set[int]] = {}
+    un_pairs: dict[int, set[int]] = {}
+    ss_pairs: dict[int, set[int]] = {}
+    for src, dst, kind in frozen("continuations", continuation_relations):
+        if kind == "prequel":
+            pre.setdefault(src, set()).add(dst)
+            continue
+        if kind == "sequel" and dst in main:
+            un_pairs.setdefault(src, set()).add(dst)
+        if kind == "side_story" or (store.rows.get(dst) or {}).get("format_class") == "side":
+            ss_pairs.setdefault(src, set()).add(dst)
+    follows = {"un": {m for v in un_pairs.values() for m in v},
+               "ss": {m for v in ss_pairs.values() for m in v}}
+    cont_chain = discovery_pool.prequel_chains(pre, main, follows["un"] | follows["ss"])
+    deltas = sequel_deltas_of(past, A, un_pairs, main)
+    NEXT_ORDER.clear()
+    if ASOF is not None:
+        NEXT_ORDER.update(next_order_ranker(past, store, pop, stacker, B, un_pairs, cont_chain,
+                                            deltas, ASOF))
+    global PROP, ACTIVITY
+    _, ma, _ = past.columns(A)
     PROP = (np.bincount(ma.astype(np.int64)) + 1.0) / (len(A) + 2.0)
+    ACTIVITY = activity_of(past, A)
     RANKERS.clear()
     pools = {"safe_bets": (pool_all, None), "discover": (pool_all, pool_all),
              "hidden_gems": ([m for m in gems_all if gem(store.rows[m])], None)}
-    for tab, setting in ltr.SURFACES.items():
-        if getattr(CFG, setting) > 0:
-            # as served (config.ranker_train_as_served): on the production pool,
-            # Discover's queries without Safe Bets' learned list
-            served = CFG.ranker_train_as_served
-            RANKERS[tab], rhow = order_ranker(entries, store, pop, stacker, B, pools[tab][0],
-                                              tab, pools[tab][1], rel if served else None,
-                                              RANKERS.get("safe_bets")
-                                              if tab == "discover" and served else None)
-            how += f", {tab} order {rhow} (weight {getattr(CFG, setting):g})"
+    # as served (config.ranker_train_as_served): on the production pool,
+    # Discover's queries without Safe Bets' learned list
+    on = {tab: pools[tab] for tab, setting in ltr.SURFACES.items() if getattr(CFG, setting) > 0}
+    found, hows = order_rankers(past, store, pop, stacker, B, on,
+                                rel if CFG.ranker_train_as_served else None)
+    RANKERS.update(found)
+    for tab in on:
+        how += f", {tab} order {hows[tab]} (weight {getattr(CFG, ltr.SURFACES[tab]):g})"
     print(f"snapshot {static['created'][:10]}: {len(users)} users ({len(A)} fit / {len(B)} stack /"
           f" {len(C)} eval), pool {len(pool_all)}, population model {how} [{time.time() - t0:.0f}s]",
           flush=True)
+    found = locals()
+    return SimpleNamespace(**{k: found[k] for k in SETUP})
+
+
+def run(max_eval: int) -> dict:
+    t0 = time.time()
+    s = setup(t0)
+    (entries, static, store, _derived, _past, _users, _A, _B, C, pop, stacker, _how, pool_all,
+     gems_all, rel, sequels, retells, reach, _main, un_pairs, ss_pairs, follows, cont_chain,
+     deltas) = (getattr(s, k) for k in SETUP)
     out = {"snapshot": static["created"], "pop": code_hash(), "groups": {},
+           "aired_only": AIRED_ONLY, "asof": ASOF.date().isoformat() if ASOF else None,
+           "backlog_day": BACKLOG_EVAL if ASOF else None,
            "order_ranker_weight": CFG.order_ranker_weight,
+           # how the learned orders were trained (ltr.FINGERPRINT_SETTINGS)
+           "rankers": {"fingerprint": ltr.fingerprint(),
+                       "signal_tabs": sorted(ltr.signal_tabs())},
            "settings": {k: getattr(CFG, k) for k in (
                "safe_bets_memory_mix", "safe_bets_key_risk", "order_ranker_ips",
+               "order_ranker_short",
                "discover_ranker_weight", "gems_ranker_weight", "age_calibration",
                "calibration_block", "series_weight_power", "gems_popularity",
-               "gems_skip_safe_bets")}, "groupings": GROUPS}
+               "gems_skip_safe_bets", "discover_gems_every", "discover_novelty_weight",
+               "next_up_order", "side_stories_order", "known_penalty")},
+           "groupings": GROUPS}
 
     def genres(ids):
         return {g for m in ids for g in ((store.rows.get(m) or {}).get("mal_genres") or [])}
 
-    def evaluate(hist, cutoff, listed, items, truth, liked, disliked, cal, full_hist):
-        """Safe Bets, Discover and Hidden Gems for one user; their metrics and
-        the Safe Bets top 20."""
+    def evaluate(hist, cutoff, listed, items, truth, liked, disliked, cal, full_hist,
+                 began=frozenset(), planned=frozenset()):
+        """Safe Bets, Discover and Hidden Gems for one user, and Up Next and
+        Side Stories (`began`: what they started after the cutoff; `planned`:
+        what they put on Plan to Watch after it); their metrics and the Safe
+        Bets top 20."""
         sc, im, li = examples(hist, cutoff)
         if len(sc) < 5:
             return None, None
@@ -627,24 +1065,45 @@ def run(max_eval: int) -> dict:
             sc2, im2, li2 = ltr.history_examples(hist, cutoff, float("inf"))
             long_model = make_scorer(pop, stacker, store, sc2, im2, li2, cal)
         # what production keeps out for the whole list before the cutoff
-        skip = listed | rel.exclusions(full_hist)
+        started = {e["mal_id"] for e in full_hist if e["status"] != "plan_to_watch"}
+        skip = (listed | rel.exclusions(full_hist) | sequels
+                | {x for m in started for x in retells.get(m, ())})
+        if AIRED_ONLY:
+            # what the tabs could show at the cutoff: titles begun by then; a
+            # later one is no candidate and no like to find
+            late = {m for m in reach | liked | disliked | planned
+                    if later(store, m, cutoff.date())}
+            skip = skip | late
+            liked, disliked, planned = liked - late, disliked - late, planned - late
         rows = [row_of(store, m) for m in pool_all if m not in skip]
-        _, sb = ranked(scorer, rows, li, fam, store, history=hist, long_model=long_model,
-                       cutoff=cutoff)
+        sb_pool, sb = ranked(scorer, rows, li, fam, store, history=hist,
+                             long_model=long_model, cutoff=cutoff)
         top = [c.mal_id for c in sb]
-        _, disc = ranked(scorer, rows, li, fam, store, "discover", taken=set(top), history=hist,
-                         cutoff=cutoff)
+        disc_pool, disc = ranked(scorer, rows, li, fam, store, "discover", taken=set(top),
+                                 history=hist, cutoff=cutoff)
         gems_rows = [row_of(store, m) for m in gems_all if m not in skip]
-        _, gems = ranked(scorer, gems_rows, li, fam, store, "hidden_gems", history=hist,
-                         cutoff=cutoff, taken=set(top[:CFG.gems_skip_safe_bets]))
+        gems_pool, gems = ranked(scorer, gems_rows, li, fam, store, "hidden_gems",
+                                 history=hist, cutoff=cutoff,
+                                 taken=set(top[:CFG.gems_skip_safe_bets]))
+        gem_ids = [c.mal_id for c in gems]
+        # Discover as shown: with config.discover_gems_every every Nth slot
+        # from Hidden Gems' list (surfaces.interleave), which is then no tab
+        plain = [c.mal_id for c in disc]
+        every = CFG.discover_gems_every
+        shown = interleave(plain, gem_ids, set(top), every) if every > 0 else plain
         # measured against the whole history before the cutoff, not the
         # budget's sample: the habit, not what the model happened to see
         ages = rank.age_mix(full_hist, year_of(store), cutoff.year)
         m = user_metrics(scorer, top, items, truth, liked, disliked)
+        sb_ok = {r["mal_id"] for r in rows}
+        gems_ok = {r["mal_id"] for r in gems_rows if gem(store.rows[r["mal_id"]])}
+        for prefix, scored, ok in (("", sb_pool, sb_ok), ("disc_", disc_pool, sb_ok - set(top)),
+                                   ("gems_", gems_pool, gems_ok)):
+            m |= headroom(scored, ok, liked, prefix)
         m |= age_metrics(top, ages) | repeats(top, store)
-        m |= list_metrics([c.mal_id for c in disc], liked, disliked, "disc_")
-        m |= age_metrics([c.mal_id for c in disc], ages, "disc_")
-        m |= repeats([c.mal_id for c in disc], store, "disc_")
+        m |= list_metrics(shown, liked, disliked, "disc_")
+        m |= age_metrics(shown, ages, "disc_")
+        m |= repeats(shown, store, "disc_")
         m |= list_metrics([c.mal_id for c in gems], liked, disliked, "gems_")
         m |= age_metrics([c.mal_id for c in gems], ages, "gems_")
         m |= repeats([c.mal_id for c in gems], store, "gems_")
@@ -654,12 +1113,11 @@ def run(max_eval: int) -> dict:
         tails = {"r": {x for x in liked if (store.rows[x].get("mal_popularity") or 99999)
                        > popularity.GEMS_FROM},
                  "g": {x for x in liked if GEM_RANKS.get(x, 99999) > popularity.GEMS_FROM}}
-        gem_ids = [c.mal_id for c in gems]
-        lists = {"": top, "disc_": [c.mal_id for c in disc], "gems_": gem_ids}
+        lists = {"": top, "disc_": shown, "gems_": gem_ids}
         # one Discover tab with every Nth slot a gem, in place of two tabs:
         # every arm measures each N, so it compares paired with plain Discover
         for n in DMIX_EVERY:
-            lists[f"dmix{n}_"] = mixed = interleave(lists["disc_"], gem_ids, set(top), n)
+            lists[f"dmix{n}_"] = mixed = interleave(plain, gem_ids, set(top), n)
             m |= list_metrics(mixed, liked, disliked, f"dmix{n}_")
             m |= age_metrics(mixed, ages, f"dmix{n}_")
         for prefix, ids in lists.items():
@@ -669,43 +1127,114 @@ def run(max_eval: int) -> dict:
         m["gems_sb20"] = len(set(gem_ids[:20]) & set(top[:20])) / 20
         for prefix in ("", "disc_", "gems_"):
             m |= age_recall(lists[prefix], liked, store, cutoff.year, prefix)
+        # the three tabs' first 50 together: a title moving from one tab to
+        # another leaves this unchanged, so it tells a shift between tabs
+        # from a gain (2026-11-07: Safe Bets' learned order trained within
+        # age groups took Discover's older hits and left it its new ones)
+        union = list(dict.fromkeys(top[:50] + lists["disc_"][:50] + gem_ids[:50]))
+        if liked:
+            m["any_r50"] = len(set(union) & liked) / len(liked)
+            # Safe Bets' and Discover's alone: the two tabs left once Hidden
+            # Gems is part of Discover (config.discover_gems_every)
+            m["any2_r50"] = len(set(top[:50] + lists["disc_"][:50]) & liked) / len(liked)
+        m |= age_recall(union, liked, store, cutoff.year, "any_", n=len(union))
+        # what the user went on to put on Plan to Watch (described): a title
+        # they had not decided on at the cutoff and then wanted - the app's
+        # "queued", its most frequent reaction - whatever became of it later
+        if len(planned) >= 2:
+            for prefix in ("", "disc_", "gems_"):
+                m[f"{prefix}q50"] = len(set(lists[prefix][:50]) & planned) / len(planned)
+            m["any_q50"] = len(set(union) & planned) / len(planned)
+        past = past_season(store, liked, cutoff.date())
+        for prefix in ("", "disc_", "gems_"):
+            m |= past_metrics(lists[prefix], past, prefix)
+        if len(past) >= 3:
+            m["any_r50p"] = len(set(union) & past) / len(past)
+        # Up Next and Side Stories, from the whole list before the cutoff
+        for prefix, pairs, anchored in (("un", un_pairs, True), ("ss", ss_pairs, False)):
+            offer = discovery_pool.continuations(full_hist, listed, cutoff.date(), store.rows,
+                                                 pairs, cont_chain)
+            cands = continuation_candidates(scorer, offer, fam, store,
+                                            deltas if anchored else None)
+            if not cands:
+                continue
+            for name, order in continuation_orders(cands, prefix, cutoff.toordinal()).items():
+                m |= next_metrics(order, began, liked, name)
+            if prefix == "un" and NEXT_ORDER:
+                mine = [e["score"] for e in full_hist if e["score"] > 0]
+                X = next_order.features(cands, float(np.mean(mine)) if mine else 7.0,
+                                        len(full_hist), cutoff.toordinal())
+                for name, ranker in NEXT_ORDER.items():
+                    s = ranker.score(X)
+                    order = [cands[k] for k in np.argsort(-s, kind="stable")]
+                    m |= next_metrics(one_per_franchise(order), began, liked, name)
+                if CFG.next_up_order == "learned":
+                    # Up Next as shipped: the learned order without SERVED_DROP's features
+                    served = next(k for k, d in NEXT_DROPS.items()
+                                  if set(d) == set(next_order.SERVED_DROP))
+                    m |= {f"un_{k[len(served) + 1:]}": v for k, v in m.items()
+                          if k.startswith(served + "_")}
+            if b := began & follows[prefix]:
+                m[f"{prefix}_cover"] = len(b & set(offer)) / len(b)
+        # rated or dropped after the cutoff: the future titles and the drops
+        watched = set(items) | disliked
+        for prefix, ids in lists.items():
+            w50 = set(ids[:50]) & watched
+            if w50:
+                m[f"{prefix}like50"] = len(w50 & liked) / len(w50)
         return m, top[:20]
 
-    for budget in BUDGETS:
+    groups = [(f"sampled {budget}", budget, max_eval) for budget in BUDGETS]
+    if WHOLE_USERS > 0 and ASOF is not None:
+        groups.append((WHOLE, 0, WHOLE_USERS))
+    for group, budget, most in groups:
         per, tops, pops = {}, [], []
         urng = np.random.default_rng(SEED + budget)
         for u in C:
-            if len(per) >= max_eval:
+            if len(per) >= most:
                 break
             es = entries[u]
             scored_all = [(e["mal_id"], float(e["score"]), e["at"]) for e in es if e["score"] > 0]
-            _, test_s, cutoff = split_user(scored_all, urng)
+            logged = backlog.backlog(es, BACKLOG_EVAL) if ASOF is not None else set()
+            if ASOF is not None:        # everyone's future: what they rated after it
+                cutoff = ASOF
+                test_s = [x for x in scored_all if x[2] >= cutoff and x[0] not in logged]
+                if len(test_s) < 3:
+                    continue
+            else:
+                _, test_s, cutoff = split_user(scored_all, urng)
             mean = float(np.mean([s for _, s, _ in scored_all]))
             test_ids = {m for m, _, _ in test_s}
             history = [e for e in es if e["mal_id"] not in test_ids and e["at"] < cutoff]
-            if len(history) < budget:
+            if len(history) < (budget or WHOLE_MIN):
                 continue
-            seen = [history[i] for i in urng.permutation(len(history))[:budget]]
+            seen = ([history[i] for i in urng.permutation(len(history))[:budget]] if budget
+                    else history)
             # the list at the cutoff: what was added later is still a candidate
             listed = {e["mal_id"] for e in history}
             liked = {m for m, s, _ in test_s if s >= max(mean, 7.0)}
             disliked = {m for m, s, _ in test_s if s < mean - 1}
-            disliked |= {e["mal_id"] for e in es if e["status"] == "dropped" and e["at"] >= cutoff}
+            disliked |= {e["mal_id"] for e in es if e["status"] == "dropped" and e["at"] >= cutoff
+                         and e["mal_id"] not in logged}
+            began = {e["mal_id"] for e in es if e["at"] >= cutoff
+                     and e["status"] != "plan_to_watch" and e["mal_id"] not in logged}
+            planned = {e["mal_id"] for e in es if e["at"] >= cutoff
+                       and e["status"] == "plan_to_watch"}
             m, top = evaluate(seen, cutoff, listed, [m for m, _, _ in test_s],
                               np.array([s for _, s, _ in test_s]), liked, disliked, (1.0, 0.0),
-                              history)
+                              history, began, planned)
             if m is None:
                 continue
             per[str(u)] = m
             tops.append(set(top))
             pops.extend(store.rows[x].get("mal_popularity") or 99999 for x in top)
         pairs = list(itertools.islice(itertools.combinations(range(len(tops)), 2), 3000))
-        out["groups"][f"sampled {budget}"] = {
+        out["groups"][group] = {
             "users": per,
             "overlap": float(np.mean([len(tops[a] & tops[b]) / len(tops[a] | tops[b])
                                       for a, b in pairs])) if pairs else None,
             "pop": float(np.median(pops)) if pops else None}
-        print(f"  sampled {budget}: {len(per)} users [{time.time() - t0:.0f}s]", flush=True)
+        print(f"  {group}: {len(per)} users [{time.time() - t0:.0f}s]", flush=True)
 
     # the reference profile, 8 temporal splits
     ref = static["ref"]
@@ -722,7 +1251,11 @@ def run(max_eval: int) -> dict:
                           [r["mal_id"] for r in test],
                           np.array([float(r["score"]) for r in test]),
                           {r["mal_id"] for r in test if r["score"] >= max(mean, 7.0)},
-                          {r["mal_id"] for r in test if r["score"] < mean - 1}, ref["cal"], hist)
+                          {r["mal_id"] for r in test if r["score"] < mean - 1}, ref["cal"], hist,
+                          {r["mal_id"] for r in le
+                           if r["at"] >= cutoff and r["status"] != "plan_to_watch"},
+                          {r["mal_id"] for r in le
+                           if r["at"] >= cutoff and r["status"] == "plan_to_watch"})
         if m is None:
             continue
         per[f"split {h}"] = m
@@ -815,6 +1348,15 @@ def compare(new: dict, old: dict | None) -> bool:
     if pvalues:
         print(f"\ngate: {len(pvalues)} primary comparisons, Holm at {ALPHA}: "
               f"{len(decided)} decided")
+    if old and old.get("aired_only", False) != new.get("aired_only", False):
+        print("\nnote: one run took every title as a candidate, the other only those aired by"
+              " the cutoff (AIRED_ONLY) - not comparable")
+    if old and old.get("asof") != new.get("asof"):
+        print(f"\nnote: cutoff {new.get('asof') or 'per user'}, baseline's"
+              f" {old.get('asof') or 'per user'} - not comparable")
+    if old and old.get("backlog_day") != new.get("backlog_day"):
+        print(f"\nnote: the future left out bulk-logged entries at {new.get('backlog_day')},"
+              f" the baseline's at {old.get('backlog_day')} - a different truth, not comparable")
     if old and old.get("pop") != new.get("pop"):
         print("\nnote: the population code changed since the baseline (model refitted)")
     if old and old.get("snapshot") != new.get("snapshot"):
@@ -833,6 +1375,11 @@ def main() -> int:
     ap.add_argument("--snapshot", action="store_true", help="freeze the data (once)")
     ap.add_argument("--save-baseline", action="store_true")
     ap.add_argument("--max-eval", type=int, default=300)
+    ap.add_argument("--asof", type=int, metavar="DAYS", default=182,
+                    help="one cutoff for everyone, DAYS before the snapshot (ASOF);"
+                         " 0: each user's own split")
+    ap.add_argument("--whole", type=int, metavar="N", default=0,
+                    help="also N held-out users on their whole list before the cutoff (WHOLE)")
     ap.add_argument("--freeze", action="store_true",
                     help="read the live tables as the first frozen run did (data/live.pkl)")
     ap.add_argument("--compare", nargs=2, metavar=("NEW", "BASE"),
@@ -851,6 +1398,8 @@ def main() -> int:
         global LIVE
         LIVE = pickle.loads(FROZEN.read_bytes()) if FROZEN.exists() else {}
         print(f"live tables frozen: {sorted(LIVE) or 'from this run'}", flush=True)
+    global ASOF_DAYS, WHOLE_USERS
+    ASOF_DAYS, WHOLE_USERS = a.asof, a.whole
     new = run(a.max_eval)
     LATEST.write_text(json.dumps(new, indent=1))
     old = json.loads(BASELINE.read_text()) if BASELINE.exists() else None

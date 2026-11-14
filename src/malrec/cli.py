@@ -314,20 +314,32 @@ def ranker_train(users: int = typer.Option(2400, help="stacker users to learn fr
                      False, help="only tabs the active population model has no ranker for yet")
                  ) -> None:
     """Train learned orders for the active population model on its stacker
-    users (~25 minutes each, a few hundred MB). Used only for tabs whose
-    weight setting is > 0 (recsys/ltr.py SURFACES)."""
+    users (the tabs in one pass, a few hundred MB). Used only for tabs whose
+    weight setting is > 0 (recsys/ltr.py SURFACES), and Up Next's while
+    next_up_order is "learned" (recsys/next_order.py; `--surface next_up`)."""
+    from .recsys import next_order
     from .recsys.ltr import SURFACES, enabled_surfaces, has_ranker, train_for_active
     _setup()
-    tabs = list(surface) if surface else sorted({"safe_bets", *enabled_surfaces()},
-                                                key=list(SURFACES).index)
+    learned_next = settings().next_up_order == "learned"
+    tabs = list(surface) if surface else sorted(
+        {"safe_bets", *enabled_surfaces()}, key=list(SURFACES).index) + (
+        ["next_up"] if learned_next else [])
+    todo = []
     for tab in tabs:
-        if tab not in SURFACES:
-            typer.echo(f"no learned order for {tab!r}; one of {sorted(SURFACES)}", err=True)
+        if tab not in SURFACES and tab != "next_up":
+            typer.echo(f"no learned order for {tab!r}; one of {sorted(SURFACES)} or next_up",
+                       err=True)
             raise typer.Exit(1)
-        if if_missing and has_ranker(tab):
+        if if_missing and (next_order.active() is not None if tab == "next_up"
+                           else has_ranker(tab)):
             typer.echo(f"{tab}: the active population model has a ranker; nothing to do")
             continue
-        typer.echo(json.dumps(train_for_active(users, tab), indent=2, default=str))
+        todo.append(tab)
+    tabs_todo = tuple(t for t in todo if t != "next_up")
+    for r in train_for_active(users, tabs_todo) if tabs_todo else []:
+        typer.echo(json.dumps(r, indent=2, default=str))
+    if "next_up" in todo:
+        typer.echo(json.dumps(next_order.train_for_active(users), indent=2, default=str))
 
 
 @ranker_app.command("check")
@@ -335,9 +347,12 @@ def ranker_check() -> None:
     """Exit 1 when a tab's learned order is switched on but the active
     population model has no ranker for the current settings: the tab serves
     its hand-built order until one is trained (scripts/deploy.sh runs this)."""
+    from .recsys import next_order
     from .recsys.ltr import enabled_surfaces, fingerprint, has_ranker
     _setup(verbose=False)
     missing = [t for t in enabled_surfaces() if not has_ranker(t)]
+    if settings().next_up_order == "learned" and next_order.active() is None:
+        missing.append("next_up")
     if missing:
         typer.echo(f"no ranker for the current settings ({fingerprint()}): {', '.join(missing)}"
                    " - hand-built order until `malrec ranker train --if-missing`")

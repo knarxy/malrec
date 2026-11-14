@@ -28,3 +28,6 @@ experiments/bench/latest.json
 
 # audit reports (scripts/audit.sh) can quote what they found
 audit/
+
+# the candidate files of experiments/exp_dump.py
+experiments/bench/dump/

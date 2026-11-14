@@ -97,7 +97,6 @@ def state(user_id: int) -> dict:
 
 def run_task(kind: str, user_id: int) -> None:
     from . import onboarding, refresh
-    from .ingest.jobs import sync_user_list
     from .model import invalidate_scorer
     from .surfaces import build_all
     name = scalar("SELECT mal_username FROM app_user WHERE id=%s", (user_id,))
@@ -109,7 +108,7 @@ def run_task(kind: str, user_id: int) -> None:
         return
     if kind in ("sync", "login_sync"):
         before = refresh.fingerprint(user_id)
-        sync_user_list(name, enrich=True, token=refresh.token_for(user_id))
+        refresh.sync_list(user_id, name)        # a token MAL refused: refreshed, or public
         if kind == "login_sync" and not refresh.stale(user_id, before):
             return
     invalidate_scorer(user_id)

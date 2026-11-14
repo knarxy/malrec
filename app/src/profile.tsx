@@ -80,6 +80,9 @@ function MeanRow({ name, mean, count, tone }:
 
 function Learn({ learn }: { learn: Learning }) {
   const { t } = useI18n()
+  const events = learn.min_events ?? 200
+  const users = learn.min_users ?? 8
+  const both = learn.users_both ?? 0
   return (
     <section className="pcard">
       <div className="kicker">{t('learn.title')}</div>
@@ -93,10 +96,15 @@ function Learn({ learn }: { learn: Learning }) {
       ) : (
         <>
           <div className="bar-row">
-            <span className="bar"><div style={{ width: `${Math.min(100, learn.events / 2)}%` }} /></span>
-            <span style={{ width: 70, textAlign: 'right' }}>{learn.events} / 200</span>
+            <span className="bar"><div style={{ width: `${Math.min(100, (100 * learn.events) / events)}%` }} /></span>
+            <span style={{ width: 70, textAlign: 'right' }}>{learn.events} / {events}</span>
           </div>
-          <p className="note">{t('learn.pending', { p: learn.positive, n: learn.negative })}</p>
+          <p className="note">{t('learn.accounts', { b: both, k: users })}</p>
+          {learn.events >= events && both >= users && <p className="note">{t('learn.unclear')}</p>}
+          <p className="note">{t('learn.pending', {
+            p: learn.positive, n: learn.negative, u: learn.users ?? 0, e: events, k: users,
+            since: learn.since ? t('learn.since', { d: new Date(learn.since).toLocaleDateString() }) : '',
+          })}</p>
         </>
       )}
     </section>

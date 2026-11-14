@@ -231,6 +231,12 @@ class Settings(BaseSettings):
     # the reference profile). Needs a ranker for the active population
     # model (malrec ranker train); without one the hand-tuned key applies.
     order_ranker_weight: float = 0.0
+    # Below this many ratings Safe Bets orders by its learned order alone
+    # (ltr.mix_weight): at 25 entries the whole share finds more (recall@50
+    # +.014, hit@10 +.017) and so do the three tabs together (+.011), with
+    # Discover within noise; from 150 entries on it only moves new titles
+    # over from Discover (benchmark at one cutoff, 2026-11-08). 0 = off.
+    order_ranker_short: int = 0
     # The learned order's training labels weighted against popularity
     # (recsys/ltr.py, inverse_propensity): 0 = plain labels. 0.5 and 1 lifted
     # Safe Bets' IPS recall@50 (+.006-.011 at 150/400 entries) by taking the
@@ -293,6 +299,95 @@ class Settings(BaseSettings):
     # within noise on every gated metric (1.0: hit@10 at 400 entries +.007,
     # not decided), so it stays.
     gems_novelty_weight: float = 2.2
+    # Discover's novelty weight in the rerank: the tab's discovery dial,
+    # points of the order key for a title past popularity #5,000 over one in
+    # the top ten (rank.novelty). Was a constant 1.0 in surfaces.SPECS.
+    discover_novelty_weight: float = 1.0
+    # One discovery tab: every Nth slot of Discover is the next of Hidden Gems'
+    # own list (its pool, its learned order), which is then no tab of its own;
+    # 0: two tabs. Every 3rd: at 400 entries Discover's recall@50 .051 ->
+    # .077 and top 10 .029 -> .039, at 150 .054 -> .064, at 25 unchanged,
+    # the reference profile's top 10 too (bench.py, un_T's dmix3,
+    # 2026-11-08). One learned order over both pools found hardly more than
+    # Discover alone (dg_T): Hidden Gems' strength is its own pool.
+    discover_gems_every: int = 0
+    # The order of Up Next and of Side Stories (surfaces.continuation_order):
+    # "served" by the prediction (Up Next's half anchored on the prequel's
+    # score), "newest" the latest continuation first, "blend" the two
+    # averaged by rank, "fresh" the prediction plus a point for a title that
+    # began airing today, fading over a year; Up Next also "learned"
+    # (recsys/next_order.py, `malrec ranker train`; "fresh" until trained).
+    next_up_order: str = "served"
+    side_stories_order: str = "served"
+    # Points off the order key, at most, for a title the user has had on
+    # screen on many days without acting on it (surfaces.passed_over): the
+    # top of a tab turns over instead of showing the same titles for weeks.
+    # 0 turns it off.
+    passed_over_penalty: float = 1.0
+    # Safe Bets: points off the order key for a title the user has surely come
+    # across and let pass - per log10 step it sits inside the
+    # surfaces.KNOWN_RANK most popular, two or more years after its release,
+    # times the ranking share (thin lists are left alone: for them the popular
+    # titles are the find). Applied like passed_over, after the learned order,
+    # so no ranker depends on it. On the benchmark's users the old, popular
+    # slots earn their place (liked later as often as the rest), so this is a
+    # choice of what a find is, not a gain: at 0.15 nothing the gate counts
+    # moves and the liked titles outside the 300 best known gain a little; from
+    # 0.3 the older liked titles go (results_objective_2026-11-12.txt). 0 = off.
+    known_penalty: float = 0.0
+    # The learned orders' labels: with > 0 a title the user went on to rate a
+    # point under their mean, or to drop, ranks below one never rated (the
+    # gain of "never rated"; recsys/ltr.py _labels). 0: both are a 0.
+    ranker_dislike_gain: float = 0.25
+    # The learned orders of these tabs (comma-separated: safe_bets, discover,
+    # hidden_gems; or "all") also see the population model's parts apart
+    # (ltr.SIGNAL_FEATURES): kNN and MF deviation, how much of the user's
+    # rating history speaks to the title, co-occurrence and EASE each on its
+    # own - not only the blend (pred_pop) and the mixed relevance (rel_z).
+    # Every tab's with them: Safe Bets' finds more (recall@50 +.009 at 25 and
+    # 150 entries), Hidden Gems' top 10 at 400 entries less (hit@10 -.020)
+    # (bench.py --asof 182, s_T, 2026-11-08); Safe Bets' alone in compose
+    # (sigsb_T).
+    ranker_signal_features: str = ""
+    # The learned orders learn only from titles that had begun airing by each
+    # training user's cutoff (ltr.aired_by), as the tabs can only show those.
+    # Off, a query also holds the shows that came out after it, with the
+    # popularity and score they reached later: 41 % of the liked future
+    # titles in the benchmark's sample, 73 % of the new ones (2026-11-07).
+    ranker_aired_only: bool = False
+    # The learned orders also see popularity as it stood at the time
+    # (ltr.TIME_FEATURES): a title's share of the population sample's watching
+    # before the moment and in the half year before it. MAL's member count
+    # and score are today's, which in training tells which of a cutoff's
+    # recent shows became hits; at the cutoff, how many in the sample had
+    # watched an older title found more of the ones liked next (recall@50
+    # .372 against .325 for today's popularity, 2026-11-07).
+    ranker_time_features: bool = False
+    # Every training user cut at one moment this many days ago, what they
+    # rated since then the labels (ltr.train_windows); 0 = each user's own
+    # split (newest 20 % of their ratings), which puts the median training
+    # query years back, with today's popularity, score and co-watching.
+    ranker_train_window_days: int = 0
+    # How many such windows, back to back (the newest ending now): each user
+    # makes a query in every window they rated >= 3 titles in. One window
+    # leaves the learned orders a sixth of the positives of per-user splits
+    # (2026-11-08).
+    ranker_train_windows: int = 1
+    # Fit the learned orders longer: up to 2,000 trees, stopped when the
+    # held-out users' NDCG@50 has not improved for 100. Off: 600 trees,
+    # stopped by whichever of NDCG@10 and @50 stalls first for 50 - Hidden
+    # Gems' then stops at 53 trees. Longer (467) its top 10 found less
+    # (hit@10 -.007 to -.027), the rest within noise (benchmark, 2026-11-08).
+    ranker_long_fit: bool = False
+    # What a training user went on to log in bulk (recsys/backlog.py: undated,
+    # on a day with at least this many of their entries) is no label for the
+    # learned orders but a candidate they knew and did not watch next - as the
+    # benchmark and production meet it. 0: every rating after the cutoff is a
+    # label. (No label and no candidate either: Safe Bets unchanged, bt1_T.)
+    ranker_skip_backlog: int = 0
+    # Discover's own popularity correction of its learned order's labels
+    # (ltr.ranker_ips); negative: order_ranker_ips, as for the other tabs
+    discover_ranker_ips: float = -1.0
     # Share of the risk term in Safe Bets' hand-built key; the learned order
     # reads the risk parts as features whatever this is. 0 (risk left to the
     # ranker alone) cost recall@50 -.008 at 400 entries (exp_blend.py,
@@ -344,6 +439,10 @@ class Settings(BaseSettings):
     relevance_weight: float = 0.5
     relevance_weight_personal: float = 0.0
     novelty_weight: float = 1.0      # "balanced", chosen by the user
+    # In-app reactions count for learn.learn_weights from this day on (ISO
+    # date or time; empty: all): when the lists change, the counter starts
+    # again, and the report compares each tab before and after it.
+    learning_since: str = ""
     # Prediction spread (sd of shown scores across a candidate list) at which
     # novelty gets its full weight; flatter models get proportionally less, so
     # novelty can break ties but never decide a ranking on its own. Measured

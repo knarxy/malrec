@@ -250,7 +250,14 @@ class HybridScorer:
         return out
 
     def predict_ids(self, ids: list[int]) -> np.ndarray:
-        return self.um.predict(ids)
+        """The raw prediction per title, kept: a title's does not depend on
+        what else is asked with it, and the tabs (Discover's Safe Bets list,
+        the learned orders' training) ask for the same pool again and again."""
+        known = self.__dict__.setdefault("_predicted", {})
+        new = [m for m in dict.fromkeys(ids) if m not in known]
+        if new:
+            known.update(zip(new, self.um.predict(new).tolist()))
+        return np.array([known[m] for m in ids], dtype=float)
 
     def calibrate(self, raw) -> np.ndarray:
         a, b = self.calibration

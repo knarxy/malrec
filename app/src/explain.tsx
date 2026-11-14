@@ -54,7 +54,9 @@ export function Why({ reasons }: { reasons: Reason[] }) {
 
   const s: ReactNode[] = []
   if (cont) {
-    s.push(withTitles(t(coming ? 'x.new_in' : 'x.continues', { s: cont.your_score }), cont.title))
+    // a sequel of a title finished without a score has no score to quote
+    const key = coming ? 'x.new_in' : cont.your_score ? 'x.continues' : 'x.continues_done'
+    s.push(withTitles(t(key, { s: cont.your_score }), cont.title))
   } else if (liked.length) {
     const two = liked.slice(0, 2)
     s.push(withTitles(t(two.length > 1 ? 'x.fans2' : 'x.fans1',
@@ -144,7 +146,7 @@ export function Reasons({ item }: { item: Recommendation }) {
               {links.map((l) => (
                 <li key={l.title}>
                   <span className="r-title">{l.title}{l.note && <span className="r-note"> · {l.note}</span>}</span>
-                  <b>{l.score}</b>
+                  {l.score ? <b>{l.score}</b> : null}
                 </li>
               ))}
             </ul>

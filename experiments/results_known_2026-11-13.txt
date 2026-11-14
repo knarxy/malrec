@@ -1,0 +1,81 @@
+A learned "seen already" for Safe Bets (2026-11-13, branch testing; experiments/exp_known.py).
+
+Question: surfaces.known_already (known_penalty) guesses what a user has seen and not logged
+from popularity and age, and the benchmark found nothing in it (results_objective_2026-11-12.txt,
+section 6). Does a model that learns "seen, not on the list" from the list itself do better?
+
+Hypothesis: yes - a classifier on the ranker's own inputs tells a seen title from the other
+candidates with AUC .80 or more (popularity .72-.74), tells it from a title the user honestly
+begins later (.70 or more), carries over to the real case, and as a penalty takes a third of
+the already seen titles out of the top 10 with hits and the older titles' recall held.
+
+Two readings of "seen and not on the list" (exp_dump.py, 600 held-out users per group, the
+stacker users' queries for training):
+  hidden   the entries of the list the model was not shown, left in as candidates ("inc" sets):
+           a simulated gap, missing at random, about half of a shortlist
+  bulk     the titles logged in bulk after the cutoff (no finish date, 20+ entries on one day):
+           a real gap. 73 of 600 users (12 %) have any; in their shortlist 13 (median), median
+           popularity #972, 51 % ten or more years old, 11 % at most a year (honestly begun:
+           #1,179, 34 %, 32 %). In those users' served top 10, 14 % of the slots are such
+           titles, exactly as many as are liked finds (hit10 .147 at 400 entries).
+
+1. What each score knows (AUC within a user's shortlist: against every other candidate |
+   against the titles honestly begun after the cutoff; 25 / 150 / 400 entries):
+
+                             hidden (simulated)                  bulk (real), benchmark's shortlist
+  popularity                 .72 | .63   .74 | .66   .72 | .67   .69 | .50   .65 | .48   .61 | .50
+  known_already's steps      .67 | .59   .66 | .59   .64 | .59   .60 | .49   .58 | .48   .56 | .49
+  learned order              .72 | .45   .76 | .45   .74 | .45   .70 | .44   .74 | .40   .71 | .38
+  classifier for hidden      .77 | .63   .82 | .65   .81 | .66   .71 | .50   .72 | .49   .68 | .47
+  classifier for bulk        .75 | .57   .79 | .55   .77 | .53   .72 | .48   .75 | .48   .72 | .44
+
+   First half of the hypothesis holds for the simulated gap (.77-.82 against .72-.74). The rest
+   does not: against the titles a user honestly begins next no score tells a really unlogged
+   title apart (.44-.50) - not the classifier fitted on exactly those titles. They are the same
+   kind of title: what people with this list have. The simulated gap is not like the real one
+   either (its top-10 titles have median popularity #38-50, the real ones #972).
+
+2. As a penalty (g standard deviations of the mixed key off per standard deviation of the
+   score, on the served order; 400 entries, change against the order as served):
+
+   the benchmark's world        hit10     hit10p    r50old    like50    bulk-logged top-10 slots
+   base                         .083      .064      .461      .725      .018
+   known_already's steps .3     -.001     -.002*    +.001     +.002     -.0015*
+   classifier (hidden) .3       -.001     -.007*    -.023*    +.003     -.0022*
+   classifier (hidden) .6       -.000     -.020*    -.077*    +.009     -.0055*
+   classifier (bulk) .3         -.004*    -.004*    -.011     +.018*    -.0025*
+   classifier (bulk) .6         -.018*    -.014*    -.065*    +.029*    -.0047*
+   the 76 users who log in bulk later (base .147 / .122 / .434 / .725 / .143):
+   classifier (hidden) .3       +.001     -.011     -.017     -.004     -.017*
+   classifier (hidden) .6       -.015     -.045*    -.072*    +.017     -.043*
+   classifier (bulk) .3         +.005     +.005     -.016     +.034*    -.020*
+   classifier (bulk) .6         -.022*    -.024*    -.080*    +.028     -.037*
+
+   the incomplete list          hit10     hit10p    r50old    top 10 already seen
+   base                         .036      .027      .288      .65
+   known_already's steps .6     +.005*    +.001     -.005     -.07*
+   classifier (hidden) .6       +.012*    -.006*    -.033*    -.23*
+   classifier (hidden) 1        +.024*    -.018*    -.155*    -.47*
+   in the base age mix: .6      +.001     -.003*    -.015     -.08*
+                        1       -.001     -.011*    -.117*    -.33*
+
+   A third of the really unlogged slots gone (classifier .6, the users who log in bulk) costs
+   a third of their finds beyond this season (hit10p .122 -> .078) and the older titles'
+   recall. In the simulated world the classifier clears most of the seen titles out of the top
+   10 (65 % -> 18 %), and what moves in is this season: beyond it hits fall, in the base age
+   mix nothing is gained. Age is the classifier's first input (a quarter of its gain) - "seen"
+   is "older", and a penalty on it is a push to the new season.
+
+3. What is at stake. Knowing exactly which titles were seen would free 14 % of the top-10
+   slots of one user in eight: about +.02 hit10 for them, +.003 over everyone - by the
+   benchmark's count. The app's own count is higher: of the 142 Safe Bets titles with a first
+   reaction, 52 were rated from the card (seen already; median popularity #88), 55 "Not for
+   me", 35 queued (usage_2026-11-08.txt).
+
+Decision: refuted, nothing taken. What a user has seen and not logged cannot be read off the
+list; whatever marks such a title marks the next find as well. known_penalty stays off, and no
+learned version of it is built. The information has to come from the user: the backend takes
+a "seen_it" reaction (feedback.py; it removes the title from every list) that no card offers -
+a card has "Not for me" and a rating, and the rating round is open below 60 ratings only,
+which no account but one is. A one-tap "seen it" on the card, or a round of "seen?" over a
+long list's first Safe Bets titles, is the owner's call; it needs no model change.

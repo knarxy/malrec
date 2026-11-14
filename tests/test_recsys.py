@@ -238,12 +238,12 @@ def test_learn_weights_needs_enough_feedback_and_recovers_the_rate(monkeypatch):
 
     def rows(n):
         out = []
-        for _ in range(n):
+        for k in range(n):
             pred, z, nov = rng.normal(7.5, 0.7), rng.normal(), rng.uniform()
             # people act as if one sd of relevance were worth 0.5 points
             p = 1 / (1 + np.exp(-2.0 * ((pred - 7.5) + 0.5 * z)))
             pos = bool(rng.uniform() < p)
-            out.append({"user_id": 1, "predicted": pred, "relevance_z": z, "novelty": nov,
+            out.append({"user_id": k % 10, "predicted": pred, "relevance_z": z, "novelty": nov,
                         "positive": pos, "negative": not pos})
         return out
 
@@ -975,6 +975,33 @@ def test_long_series_taste_counts_what_was_watched():
     assert t["user_long_lift"] < 0 and t["user_long_drop"] == 1 / (3 + 3)
 
 
+def test_consensus_and_mainstream_taste_tell_lists_apart():
+    """user_consensus follows how the user's scores track MAL's, pulled
+    toward the sample's 0.55 when there are few; user_mainstream is the mean
+    log popularity rank of what they started (2026-11-06)."""
+    from types import SimpleNamespace
+
+    from malrec.recsys.ltr import CONSENSUS_PRIOR, user_taste
+    rows = {m: {"mal_mean": 6.0 + 0.1 * m, "mal_popularity": 10 * m} for m in range(1, 41)}
+    store = SimpleNamespace(rows=rows)
+
+    def e(m, sc, st="completed"):
+        return {"mal_id": m, "score": sc, "status": st}
+    follows = user_taste([e(m, 4 + m // 6) for m in range(1, 41)], store)
+    against = user_taste([e(m, 10 - m // 6) for m in range(1, 41)], store)
+    assert follows["user_consensus"] > 0.5
+    assert against["user_consensus"] < 0
+    # three ratings say little: near the prior
+    few = user_taste([e(1, 9), e(2, 5), e(3, 7)], store)
+    assert abs(few["user_consensus"] - CONSENSUS_PRIOR[0]) < 0.2
+    assert follows["user_mainstream"] == pytest.approx(against["user_mainstream"])
+    niche = SimpleNamespace(rows={m: {**r, "mal_popularity": 1000 * m} for m, r in rows.items()})
+    assert user_taste([e(m, 7) for m in range(1, 41)], niche)["user_mainstream"] > \
+        follows["user_mainstream"]
+    # nothing started yet: the priors
+    assert user_taste([e(1, 0, "plan_to_watch")], store)["user_consensus"] == CONSENSUS_PRIOR[0]
+
+
 def test_popularity_corrected_labels_favour_the_rare_hit():
     from types import SimpleNamespace
 
@@ -991,6 +1018,31 @@ def test_popularity_corrected_labels_favour_the_rare_hit():
     # a liked popular title still counts, a liked rare one counts more, a miss is 0
     assert ips[3] == 0 and 1 <= ips[0] < ips[1] < ips[2] <= ltr.IPS_MAX_LABEL
     assert ips[1] == ltr.IPS_STEPS                   # weight 1, gain 1
+
+
+def test_dislike_labels_rank_a_hated_title_below_an_unwatched_one():
+    """ltr._labels with dislike > 0: rated a point under the mean, or
+    dropped, grades below a title never rated; liked and loved above it."""
+    from malrec.recsys import ltr
+    test = {1: 9.5, 2: 8, 3: 5, 4: 6.5}               # mean 7: loved, liked, hated, so-so
+    got = ltr._labels([1, 2, 3, 4, 5, 6], test, 7.0, dislike=0.25, dropped={6})
+    assert list(got) == [3, 2, 0, 1, 1, 0]
+    # with weights the same order in IPS_STEPS-ths: hated 0 < unseen < liked
+    w = dict.fromkeys(range(1, 7), 1.0)
+    weighted = ltr._labels([1, 2, 3, 5], test, 7.0, w, dislike=0.25)
+    assert weighted[2] == 0 < weighted[3] < weighted[1] < weighted[0]
+    # off: hated and unseen are both 0, as before
+    assert list(ltr._labels([3, 5], test, 7.0)) == [0, 0]
+
+
+def test_discover_can_have_its_own_popularity_correction(monkeypatch):
+    from malrec.config import settings
+    from malrec.recsys import ltr
+    monkeypatch.setattr(settings(), "order_ranker_ips", 0.0)
+    monkeypatch.setattr(settings(), "discover_ranker_ips", -1.0)
+    assert ltr.ranker_ips("discover") == ltr.ranker_ips("safe_bets") == 0.0
+    monkeypatch.setattr(settings(), "discover_ranker_ips", 0.5)
+    assert ltr.ranker_ips("discover") == 0.5 and ltr.ranker_ips("hidden_gems") == 0.0
 
 
 def test_age_balance_per_tab(monkeypatch):
@@ -1245,3 +1297,158 @@ def test_age_aim_scales_this_years_share():
     assert aim.share[0] == pytest.approx(0.3 / 0.7)
     assert aim.share[1] / aim.share[2] == pytest.approx(2.0)
     assert age_aim(AgeMix(np.array([1.0, 0, 0, 0, 0]), 2026, lambda m: None), 0.0).share[0] == 1.0
+
+
+def test_the_report_tells_a_new_series_from_a_known_one():
+    """report.new_series_mask: a sequel of a series started before the cutoff
+    is not a new series; a series begun inside the test counts once."""
+    import datetime as dt
+
+    from malrec.report import new_series_mask
+    t0 = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
+    series = {1: 10, 2: 10, 3: 30, 4: 30, 5: 50}
+    entries = [{"mal_id": 1, "status": "completed", "at": t0},
+               {"mal_id": 5, "status": "plan_to_watch", "at": t0}]
+    test = [{"mal_id": m} for m in (2, 3, 4, 5, 6)]
+    got = new_series_mask(test, entries, t0 + dt.timedelta(days=1), series)
+    # 2 continues series 10; 3 starts series 30, 4 continues it; 5 was only
+    # planned; 6 has no series row
+    assert got.tolist() == [False, True, False, True, True]
+
+
+def test_the_ranker_can_see_the_population_models_parts(monkeypatch):
+    """ltr.SIGNAL_FEATURES (config.ranker_signal_features): the fold-in's
+    parts as columns, the two relevance parts z-scored over the shortlist,
+    for the tabs named; the others, and every tab when it is off, train on
+    FEATURES as before."""
+    from types import SimpleNamespace
+
+    from malrec.config import settings
+    from malrec.rank import OrderTerms
+    from malrec.recsys import ltr
+    assert ltr.feature_names("safe_bets") == ltr.FEATURES
+    monkeypatch.setattr(settings(), "ranker_signal_features", "all")
+    assert all(ltr.feature_names(t)[-len(ltr.SIGNAL_FEATURES):] == ltr.SIGNAL_FEATURES
+               for t in ltr.SURFACES)
+    monkeypatch.setattr(settings(), "ranker_signal_features", "nope")
+    with pytest.raises(ValueError):
+        ltr.feature_names("safe_bets")
+    monkeypatch.setattr(settings(), "ranker_signal_features", "safe_bets")
+    assert ltr.feature_names("hidden_gems") == ltr.FEATURES
+    names = ltr.feature_names("safe_bets")
+    assert names[-len(ltr.SIGNAL_FEATURES):] == ltr.SIGNAL_FEATURES
+    fold = SimpleNamespace(
+        signals=lambda ids: {"knn": np.array([0.5, -0.2, 0.0]), "mf": np.array([0.1, 0.2, 0.3]),
+                             "rel": np.array([1.0, 2.0, 3.0])},
+        ease_scores=lambda ids: np.array([np.nan, 1.0, 3.0]),
+        evidence=lambda ids: np.array([0.0, 1.0, np.e - 1]))
+
+    class M:
+        calibration = (1.0, 0.0)
+        um = SimpleNamespace(inner=None, predict=lambda ids: np.full(len(ids), 7.0), fold=fold)
+
+        def risk_parts(self, ids, familiar):
+            return {k: np.zeros(len(ids)) for k in ("long", "disagree", "unfamiliar", "acclaim")}
+    z = np.zeros(3)
+    terms = OrderTerms(raw=np.full(3, 7.0), ok=np.ones(3, dtype=bool), shown=np.full(3, 7.0),
+                       z=z, rel=z, pop=z, mix=z, risk=z, key=np.array([3.0, 2.0, 1.0]), lam=0.5)
+    X = ltr.features(M(), terms, [0, 1, 2], [1, 2, 3], set(), {}, 50, SimpleNamespace(rows={}),
+                     names=names)
+    col = {n: X[:, k] for k, n in enumerate(names)}
+    assert np.allclose(col["sig_knn"], [0.5, -0.2, 0.0])
+    assert np.allclose(col["sig_evidence"], [0.0, np.log(2), 1.0])
+    assert np.allclose(col["sig_cooc"], [-1.2247, 0.0, 1.2247], atol=1e-4)
+    assert col["sig_ease"][0] == col["sig_ease"][1] < col["sig_ease"][2]   # unmodelled: the floor
+
+
+def test_a_title_counts_as_aired_from_its_start_date():
+    """ltr.aired_by (config.ranker_aired_only, the benchmark's AIRED_ONLY):
+    what a tab could have shown at a cutoff."""
+    import datetime as dt
+
+    from malrec.recsys import ltr
+    day = dt.date(2025, 3, 1)
+    assert ltr.aired_by(dt.date(2025, 3, 1), 2025, day)
+    assert not ltr.aired_by(dt.date(2025, 4, 1), 2025, day)
+    assert ltr.aired_by(None, 2024, day) and not ltr.aired_by(None, 2025, day)
+    assert not ltr.aired_by(None, None, day)
+
+
+def test_activity_is_popularity_as_it_stood_then(monkeypatch):
+    """ltr.Activity (config.ranker_time_features): a title's share of the
+    sample's watching before a moment and in the half year before it; a
+    ranker that reads them cannot be served without them."""
+    from types import SimpleNamespace
+
+    from malrec.config import settings
+    from malrec.recsys import ltr
+    day = 86400.0
+    act = ltr.Activity([1, 1, 1, 2, 2], [0, 10 * day, 300 * day, 290 * day, 295 * day])
+    f = act.features([1, 2, 3], 296 * day)          # day 300 is still to come
+    assert f["pop_then"][0] == f["pop_then"][1] == pytest.approx(np.log10(2.5 / 5))
+    assert f["trend_then"][1] == pytest.approx(np.log10(2.5 / 3))
+    assert f["trend_then"][0] == f["trend_then"][2] == pytest.approx(np.log10(0.5 / 3))
+    now = ltr.ActivityNow({1: (2, 0), 2: (2, 2)})   # serving's counts at day 296
+    for k, v in now.features([1, 2, 3]).items():
+        assert v == pytest.approx(f[k])
+    monkeypatch.setattr(settings(), "ranker_time_features", True)
+    assert ltr.feature_names("safe_bets")[-2:] == ltr.TIME_FEATURES
+    with pytest.raises(ValueError):
+        ltr.features(SimpleNamespace(), SimpleNamespace(), [], [], set(), {}, 0,
+                     SimpleNamespace(rows={}), names=ltr.feature_names("safe_bets"))
+
+
+def test_training_windows_are_back_to_back_and_newest_first(monkeypatch):
+    """ltr.train_windows (ranker_train_window_days, ranker_train_windows):
+    every training query at one moment; none set, each user's own split."""
+    import datetime as dt
+
+    from malrec.config import settings
+    from malrec.recsys import ltr
+    end = dt.datetime(2026, 4, 11, tzinfo=dt.UTC)
+    assert ltr.train_windows(end) is None
+    monkeypatch.setattr(settings(), "ranker_train_window_days", 100)
+    assert ltr.train_windows(end) == [(end - dt.timedelta(days=100), end)]
+    monkeypatch.setattr(settings(), "ranker_train_windows", 3)
+    w = ltr.train_windows(end)
+    assert [b - a for a, b in w] == [dt.timedelta(days=100)] * 3
+    assert w[0][1] == end and all(w[k + 1][1] == w[k][0] for k in range(2))
+
+
+def test_short_lists_take_safe_bets_learned_order_whole(monkeypatch):
+    """ltr.mix_weight: below order_ranker_short ratings Safe Bets' learned
+    order has the whole share; longer lists and the other tabs keep theirs,
+    and a tab switched off stays off."""
+    from malrec.config import settings
+    from malrec.recsys import ltr
+    cfg = settings()
+    monkeypatch.setattr(cfg, "order_ranker_weight", 0.5)
+    monkeypatch.setattr(cfg, "discover_ranker_weight", 0.75)
+    assert ltr.mix_weight("safe_bets", 10) == 0.5            # off by default
+    monkeypatch.setattr(cfg, "order_ranker_short", 40)
+    assert ltr.mix_weight("safe_bets", 39) == 1.0
+    assert ltr.mix_weight("safe_bets", 40) == 0.5
+    assert ltr.mix_weight("discover", 10) == 0.75
+    monkeypatch.setattr(cfg, "order_ranker_weight", 0.0)
+    assert ltr.mix_weight("safe_bets", 10) == 0.0
+
+
+def test_one_discovery_tab_takes_every_third_slot_from_hidden_gems(monkeypatch):
+    """config.discover_gems_every: Discover shows every Nth slot from Hidden
+    Gems' own list (surfaces.interleave: nothing Safe Bets shows, nothing
+    twice, the other list filling in when one runs out), Hidden Gems is no
+    tab of its own, and its learned order still trains."""
+    from malrec import surfaces
+    from malrec.config import settings
+    from malrec.recsys import ltr
+    cfg = settings()
+    monkeypatch.setattr(cfg, "gems_ranker_weight", 1.0)
+    assert "hidden_gems" in surfaces.shown_surfaces()
+    monkeypatch.setattr(cfg, "discover_gems_every", 3)
+    assert "hidden_gems" not in surfaces.shown_surfaces()
+    assert "discover" in surfaces.shown_surfaces()
+    assert "hidden_gems" in ltr.enabled_surfaces()
+    disc, gems = [1, 2, 3, 4, 5], [9, 3, 8, 7]
+    assert surfaces.interleave(disc, gems, set(), 3, 60) == [1, 2, 9, 3, 4, 8, 5, 7]
+    assert surfaces.interleave(disc, gems, {9}, 3, 5) == [1, 2, 3, 4, 5]
+    assert surfaces.interleave([], gems, set(), 3, 60) == gems

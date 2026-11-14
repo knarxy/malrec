@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://mal.dschw.ninja"><img alt="Live app" src="https://img.shields.io/badge/live-mal.dschw.ninja-7cb3ff?style=flat-square"></a>
-  <img alt="Python 3.12" src="https://img.shields.io/badge/python-3.12-57d9a3?style=flat-square">
+  <img alt="Python 3.15" src="https://img.shields.io/badge/python-3.15-57d9a3?style=flat-square">
   <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-%E2%9A%A1-57d9a3?style=flat-square">
   <img alt="React + Vite" src="https://img.shields.io/badge/React-Vite-7cb3ff?style=flat-square">
   <img alt="Postgres + pgvector" src="https://img.shields.io/badge/Postgres-pgvector-7cb3ff?style=flat-square">
@@ -64,11 +64,14 @@ Along with the lists:
    your list backing them, are moved down. So are very long series and
    genres you've never touched.
 5. **📈 The learned order.** For Safe Bets, Discover and Hidden Gems, a
-   ranker trained on what thousands of lists went on to rate highly has
-   half a say in the final order.
+   ranker trained on what thousands of lists went on to rate highly - and
+   on what they watched and disliked - has half a say in the final order.
 6. **🗓️ Your mix of old and new.** Those three lists keep the balance of
    new releases and older titles that your own list shows, so a
    back-catalogue fan isn't handed only this year's shows.
+7. **🔄 Fresh, not obvious.** A pick you've scrolled past for days without
+   a reaction moves down so new ones get a turn. Sequels live in Next Up;
+   the discovery tabs show stories you haven't started.
 
 Every setting was measured on held-out users before it shipped. The full
 story, with the numbers, is in **[docs/MODEL.md](docs/MODEL.md)**.

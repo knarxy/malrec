@@ -340,14 +340,131 @@ type ProspectiveCheck = {
   users: Record<string, { pairs: number; rho_before: number; rho_as_shown: number }>
 }
 
+type TabQuality = {
+  titles: number; users: number; open: number
+  added_user_mean: number | null; liked_user_mean: number | null
+  disliked_user_mean: number | null; dismissed_user_mean: number | null
+}
+
+type ListQuality = {
+  top: number; days: number; since: number
+  tabs: Record<string, TabQuality>; seen?: Record<string, TabQuality>
+}
+
+type Period = {
+  titles: number; pending: number; users: number
+  positive_user_mean: number | null; negative_user_mean: number | null
+}
+type Paired = { users: number; change: number; se: number | null } | null
+type ListChange = {
+  cut: string; top: number; days: number
+  tabs: Record<string, { before: Period; after: Period; paired: { positive: Paired; negative: Paired } }>
+}
+
 type ReportValue = {
+  lists?: ListQuality
+  since_change?: ListChange
   population_model?: { id: number; range_coverage_80_by_size: Record<string, number | null> }
   prospective_check?: ProspectiveCheck
   users?: Record<string, {
     ratings: number; half_life: number | null; range_coverage_80?: number; likely_coverage?: number
     prospective: { pairs: number; spearman?: number; bias?: number }
     gate: string | Record<string, { mean: number }>
+    gate_new?: Record<string, { mean: number }>
+    known_share?: number
   }>
+}
+
+/** What became of each tab's top 10 (learn.tab_quality): the part of the
+ * report that judges the lists, not the predicted scores. */
+function ListQualityTable({ q }: { q: ListQuality }) {
+  const { t } = useI18n()
+  return (
+    <>
+      <h3>{t('adm.lq.title')}</h3>
+      <p className="surface-note">{t('adm.lq.text', { top: q.top, days: q.days, since: q.since })}</p>
+      <OutcomeTable tabs={q.tabs} />
+      {q.seen && (
+        <>
+          <p className="surface-note">{t('adm.lq.seen', { days: q.days })}</p>
+          <OutcomeTable tabs={q.seen} />
+        </>
+      )}
+      <h3>{t('adm.report.per_account')}</h3>
+    </>
+  )
+}
+
+/** Each tab's top 10 before and after the last change of the lists
+ * (report since_change): positive and negative reactions within two weeks,
+ * and the change for the accounts seen in both periods. */
+function ChangeTable({ c }: { c: ListChange }) {
+  const { t } = useI18n()
+  const pct = (v: number | null) => (v === null ? '—' : `${(v * 100).toFixed(1)} %`)
+  const diff = (p: Paired) => (p === null ? '—'
+    : `${p.change >= 0 ? '+' : ''}${(p.change * 100).toFixed(1)}${p.se === null ? '' : ` ± ${(p.se * 100).toFixed(1)}`} (${p.users})`)
+  return (
+    <>
+      <h3>{t('adm.ch.title', { cut: c.cut })}</h3>
+      <p className="surface-note">{t('adm.ch.text', { top: c.top, days: c.days })}</p>
+      <div className="admin-table">
+        <table>
+          <thead>
+            <tr><th>{t('adm.lq.tab')}</th><th>{t('adm.ch.before')}</th><th>{t('adm.ch.after')}</th>
+              <th>{t('adm.ch.pos_change')}</th><th>{t('adm.ch.neg_change')}</th></tr>
+          </thead>
+          <tbody>
+            {Object.entries(c.tabs).map(([s, v]) => (
+              <tr key={s} style={{ fontVariantNumeric: 'tabular-nums' }}>
+                <td><b>{t(`tab.${s}`)}</b></td>
+                <td>{pct(v.before.positive_user_mean)} / {pct(v.before.negative_user_mean)}
+                  <div className="surface-note" style={{ margin: 0 }}>
+                    {t('adm.ch.titles', { n: v.before.titles, open: v.before.pending })}</div></td>
+                <td>{pct(v.after.positive_user_mean)} / {pct(v.after.negative_user_mean)}
+                  <div className="surface-note" style={{ margin: 0 }}>
+                    {t('adm.ch.titles', { n: v.after.titles, open: v.after.pending })}</div></td>
+                <td>{diff(v.paired.positive)}</td>
+                <td>{diff(v.paired.negative)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </>
+  )
+}
+
+function OutcomeTable({ tabs: rows }: { tabs: Record<string, TabQuality> }) {
+  const { t } = useI18n()
+  const pct = (v: number | null) => (v === null ? '—' : `${(v * 100).toFixed(1)} %`)
+  const tabs = Object.entries(rows)
+  return (
+    <>
+      {tabs.length === 0 ? <p className="surface-note">{t('adm.lq.none')}</p> : (
+        <div className="admin-table">
+          <table>
+            <thead>
+              <tr><th>{t('adm.lq.tab')}</th><th>{t('adm.lq.titles')}</th><th>{t('adm.lq.added')}</th>
+                <th>{t('adm.lq.liked')}</th><th>{t('adm.lq.disliked')}</th><th>{t('adm.lq.dismissed')}</th></tr>
+            </thead>
+            <tbody>
+              {tabs.map(([s, v]) => (
+                <tr key={s} style={{ fontVariantNumeric: 'tabular-nums' }}>
+                  <td><b>{t(`tab.${s}`)}</b></td>
+                  <td>{v.titles}<div className="surface-note" style={{ margin: 0 }}>
+                    {t('adm.lq.users', { n: v.users, open: v.open })}</div></td>
+                  <td>{pct(v.added_user_mean)}</td>
+                  <td>{pct(v.liked_user_mean)}</td>
+                  <td>{pct(v.disliked_user_mean)}</td>
+                  <td>{pct(v.dismissed_user_mean)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </>
+  )
 }
 
 function Report() {
@@ -369,6 +486,8 @@ function Report() {
         {r?.running ? t('adm.report.running') : t('adm.report.run')}
       </button>
       {r?.at && <p className="surface-note">{t('adm.report.at', { when: when(r.at) })}</p>}
+      {v?.since_change && <ChangeTable c={v.since_change} />}
+      {v?.lists && <ListQualityTable q={v.lists} />}
       {v?.prospective_check && <ProspectiveNote c={v.prospective_check} />}
       {v?.users && Object.entries(v.users).map(([name, u]) => (
         <div className="admin-row" key={name}>
@@ -383,6 +502,15 @@ function Report() {
                 })}
               </div>
             ) : <div className="surface-note">{t('adm.report.no_history')}</div>}
+            {u.gate_new && (
+              <div className="surface-note">
+                {t('adm.report.gate_new', {
+                  model: u.gate_new.model.mean, community: u.gate_new['community score'].mean,
+                  bias: u.gate_new['mean + item bias'].mean,
+                  p: Math.round((u.known_share ?? 0) * 100),
+                })}
+              </div>
+            )}
             {u.range_coverage_80 !== undefined && (
               <div className="surface-note">
                 {t('adm.report.coverage', { p: Math.round(u.range_coverage_80 * 100) })}

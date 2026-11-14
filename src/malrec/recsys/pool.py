@@ -76,3 +76,36 @@ def prequel_chains(pre: dict[int, set[int]], main: set[int], ids) -> dict[int, f
         if need:
             out[m] = need
     return out
+
+
+def continuations(entries: list[dict], listed: set[int], day, rows: dict[int, dict],
+                  pairs: dict[int, set[int]], chain: dict[int, frozenset[int]]
+                  ) -> dict[int, tuple[int, dict]]:
+    """What Up Next or Side Stories offers a list of these entries (mal_id,
+    score, status) on `day` (surfaces.NEXT_UP_SQL): the titles `pairs` lists
+    after a completed title rated at least max(round(mean) - 1, 6), or
+    finished unscored - not on the list (`listed`), begun airing by `day`,
+    their prerequisites (`chain`) completed. Per title the prequel it is
+    anchored on and that entry: a main-format one first, then the one rated
+    higher, as the SQL's DISTINCT ON."""
+    from .ltr import aired_by
+    scores = [e["score"] for e in entries if e["score"] > 0]
+    least = max(round(float(np.mean(scores))) - 1, 6) if scores else 6
+    completed = {e["mal_id"]: e for e in entries if e["status"] == "completed"}
+    done = set(completed)
+    best: dict[int, tuple[tuple, int, dict]] = {}
+    for p, e in completed.items():
+        if not (e["score"] >= least or e["score"] == 0):
+            continue
+        for m in pairs.get(p, ()):
+            r = rows.get(m)
+            if m in listed or r is None or not aired_by(r.get("start_date"),
+                                                         r.get("season_year"), day):
+                continue
+            if not chain.get(m, frozenset()) <= done:
+                continue
+            key = ((rows.get(p) or {}).get("format_class") == "main", e["score"], -p)
+            if m not in best or key > best[m][0]:
+                best[m] = (key, p, e)
+    return {m: (p, e) for m, (_, p, e) in best.items()}
+
