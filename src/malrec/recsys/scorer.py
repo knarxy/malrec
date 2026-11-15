@@ -155,15 +155,19 @@ class HybridScorer:
                       0 episodes: Detective Conan, Crayon Shin-chan were thin
                       lists' Hidden Gems)
         """
+        import datetime as dt
+
         from ..config import settings
         cfg = settings()
         zero = np.zeros(len(ids))
         out = {"long": zero, "disagree": zero, "unfamiliar": zero, "acclaim": zero}
-        rows = self.um.store.rows if (cfg.unfamiliar_genre_penalty > 0
-                                      or cfg.long_series_penalty > 0) else {}
+        # the store only when a title's own facts are asked for, as before
+        pos = (self.um.store.positions(ids) if cfg.unfamiliar_genre_penalty > 0
+               or cfg.long_series_penalty > 0 else np.zeros(0, dtype=np.intp))
         if cfg.long_series_penalty > 0:
-            out["long"] = cfg.long_series_penalty * np.array(
-                [float(is_long_series(rows.get(m) or {})) for m in ids])
+            # is_long_series per title, from the store's flags for this year
+            out["long"] = cfg.long_series_penalty * self.um.store.long_series(
+                dt.datetime.now(dt.UTC).year)[pos].astype(np.float64)
         if self.um.mode not in ("sized", "blend") or self.um.inner is None:
             return out
         trust = min(1.0, float(self.um.lam) / max(cfg.blend_lam_max, 1e-6))
@@ -176,10 +180,12 @@ class HybridScorer:
                                            0.0), nan=0.0)
             out["disagree"] = trust * cfg.disagreement_penalty * slope * gap
         if cfg.unfamiliar_genre_penalty > 0 and familiar is not None:
+            # a genre (not a demographic) absent from `familiar`
+            store = self.um.store
+            genres, n = store.content().genres, len(store.rows)
+            fam = frozenset(familiar)
             out["unfamiliar"] = trust * cfg.unfamiliar_genre_penalty * np.array([
-                float(any(g not in DEMOGRAPHICS and g not in familiar
-                          for g in ((rows.get(m) or {}).get("mal_genres") or [])))
-                for m in ids])
+                float(k < n and not genres[k] <= fam) for k in pos.tolist()])
         if cfg.acclaim_penalty > 0:
             lift = np.maximum(self.acclaim_lift(ids), 0.0)
             e0 = cfg.acclaim_evidence_e0
@@ -236,17 +242,19 @@ class HybridScorer:
         names = list(p.vocab.names)
         coef = np.asarray(p.ridge.coef_, dtype=float)
         if getattr(self, "_acclaim_ref", None) is None:
-            rated = p.rows([m for m, v in self._scores.items() if v > 0])
-            self._acclaim_ref = p._features(rated).mean(0) if rated else None
-        rows = p.rows(ids)
-        if self._acclaim_ref is None or not rows:
+            rated_ids = [m for m, v in self._scores.items() if v > 0]
+            rated = p._known(rated_ids)
+            self._acclaim_ref = (p._features_ids(rated, rated_ids).mean(0) if rated
+                                 else None)
+        known = p._known(ids)
+        if self._acclaim_ref is None or not known:
             return out
         cons = np.array([n in CONSENSUS_FEATURES for n in names]
                         + [False] * (len(coef) - len(names)))
-        D = (p._features(rows) - self._acclaim_ref) * coef
+        D = (p._features_ids(known, ids) - self._acclaim_ref) * coef
         pos = {m: k for k, m in enumerate(ids)}
-        for r, d in zip(rows, D):
-            out[pos[r["mal_id"]]] = d[cons].sum()
+        for m, d in zip(known, D):
+            out[pos[m]] = d[cons].sum()
         return out
 
     def predict_ids(self, ids: list[int]) -> np.ndarray:

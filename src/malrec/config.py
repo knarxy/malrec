@@ -321,9 +321,10 @@ class Settings(BaseSettings):
     side_stories_order: str = "served"
     # Points off the order key, at most, for a title the user has had on
     # screen on many days without acting on it (surfaces.passed_over): the
-    # top of a tab turns over instead of showing the same titles for weeks.
-    # 0 turns it off.
-    passed_over_penalty: float = 1.0
+    # top of a discovery tab turns over, slowly, instead of showing the same
+    # titles for weeks. Not in Safe Bets; 1.0 until 2026-11-15, which
+    # reshuffled the lists daily. 0 turns it off.
+    passed_over_penalty: float = 0.3
     # Safe Bets: points off the order key for a title the user has surely come
     # across and let pass - per log10 step it sits inside the
     # surfaces.KNOWN_RANK most popular, two or more years after its release,
@@ -385,6 +386,10 @@ class Settings(BaseSettings):
     # benchmark and production meet it. 0: every rating after the cutoff is a
     # label. (No label and no candidate either: Safe Bets unchanged, bt1_T.)
     ranker_skip_backlog: int = 0
+    # Processes the per-user training loops run on (recsys/parallel.py:
+    # learned orders, the display calibration); the same results at any
+    # number. 1: in the calling process. The lab sets its CPU count.
+    train_workers: int = 1
     # Discover's own popularity correction of its learned order's labels
     # (ltr.ranker_ips); negative: order_ranker_ips, as for the other tabs
     discover_ranker_ips: float = -1.0

@@ -329,6 +329,7 @@ def popularity_columns(store, day: dt.date) -> None:
         row = store.rows.get(r["mal_id"])
         if row is not None:
             row["members"], row["start_date"] = r["mal_num_list_users"], r["start_date"]
+    store.changed()
     GEM_RANKS.clear()
     GEM_RANKS.update(popularity.grown_ranks(
         ((r["mal_id"], r["mal_num_list_users"], r["start_date"]) for r in rows), day))
@@ -360,6 +361,7 @@ def as_of_popularity(store, entries, t: dt.datetime) -> None:
                         key=lambda m: -store.rows[m]["members"])
     for rank_, m in enumerate(by_members, 1):
         store.rows[m]["mal_popularity"] = rank_
+    store.changed()
     rows = [(m, r["members"], r.get("start_date")) for m, r in store.rows.items()
             if r.get("members")]
     GEM_RANKS.clear()
@@ -393,6 +395,7 @@ def groupings(store) -> str:
         "SELECT mal_id, series_id FROM series"))}
     for m, row in store.rows.items():
         row["franchise_id"] = fr.get(m, m)
+    store.changed()
     return hashlib.sha256(repr((sorted(fr.items()), sorted(se.items()))).encode()).hexdigest()[:8]
 
 
@@ -1220,6 +1223,10 @@ def run(max_eval: int) -> dict:
                      and e["status"] != "plan_to_watch" and e["mal_id"] not in logged}
             planned = {e["mal_id"] for e in es if e["at"] >= cutoff
                        and e["status"] == "plan_to_watch"}
+            # serial on purpose: evaluate() predicts with the learned orders
+            # (LightGBM, OpenMP), which a process forked after the parent used
+            # OpenMP can hang in (2026-11-15) - recsys/parallel.py is for the
+            # training loops, which never predict with them
             m, top = evaluate(seen, cutoff, listed, [m for m, _, _ in test_s],
                               np.array([s for _, s, _ in test_s]), liked, disliked, (1.0, 0.0),
                               history, began, planned)

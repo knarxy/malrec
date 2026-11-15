@@ -117,9 +117,18 @@ def choose_alpha(X, y, w, alphas=RIDGE_ALPHAS, folds: int = 10) -> float:
         xm, ym = sw @ Xt, sw @ yt
         s = np.sqrt(wt)
         A = (Xt - xm) * s[:, None]
-        evals, V = np.linalg.eigh(A.T @ A)
-        proj = V.T @ (A.T @ ((yt - ym) * s))
-        Xte = (X[te] - xm) @ V
+        if A.shape[0] < A.shape[1]:
+            # fewer ratings than columns: the same solutions from the n x n
+            # Gram matrix, b = A'U (S + a)^-1 U'(y - m) with A A' = U S U' -
+            # the alpha chosen as from the p x p one on every list measured
+            # (experiments/exp_speed.py, 2026-11-15)
+            evals, U = np.linalg.eigh(A @ A.T)
+            proj = U.T @ ((yt - ym) * s)
+            Xte = (X[te] - xm) @ (A.T @ U)
+        else:
+            evals, V = np.linalg.eigh(A.T @ A)
+            proj = V.T @ (A.T @ ((yt - ym) * s))
+            Xte = (X[te] - xm) @ V
         for k, a in enumerate(alphas):
             r = Xte @ (proj / (evals + a)) + ym - y[te]
             err[k] += float(np.average(r ** 2, weights=w[te]))

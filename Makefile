@@ -83,7 +83,7 @@ RSYNC_EXCLUDES := --exclude .venv --exclude app/node_modules/ --exclude app/dist
 	--exclude __pycache__/ --exclude .pytest_cache/ --exclude .ruff_cache/ \
 	--exclude '*.tsbuildinfo' --exclude .env --exclude malrec.dump \
 	--exclude .git --exclude .make.local --exclude .publish.local --exclude /audit/ \
-	--exclude .claude/
+	--exclude .claude/ --exclude .venv-ui --exclude /sim-shots/
 
 .PHONY: dev-sync dev-up dev-lab dev-test bench bench-baseline bench-snapshot dev-ps dev-logs
 
@@ -121,6 +121,28 @@ bench-snapshot: dev-sync
 
 dev-ps:
 	ssh $(DEV) 'docker ps --filter name=malrec --format "{{.Names}}\t{{.Status}}\t{{.Ports}}"'
+
+# ------------------------------------------------ end-to-end simulation --
+# The real frontend on the real API, signed in as one account, on a copy of
+# the database (scripts/sim.sh, experiments/sim_api.py): `make sim-up` (the
+# copy from the newest backup, SIM_FRESH=--fresh for a new one; SIM_USER=...
+# for another account than the server's MALREC_USER), then `make sim-tunnel`
+# and `make sim-ui` in two shells - the app at http://127.0.0.1:5173 - and
+# `make sim-shots` for screenshots as a phone and a desktop browser
+# (SIM_ARGS='--search "frieren" --only phone'). `make sim-down` when done:
+# the copy holds account data.
+SIM_PORT ?= 18000
+.PHONY: sim-up sim-down sim-status sim-tunnel sim-ui sim-shots
+sim-up: dev-sync
+	ssh $(DEV) '$(if $(SIM_USER),SIM_USER=$(SIM_USER) )$(DEV_DIR)/scripts/sim.sh up $(SIM_FRESH)'
+sim-down:   ; ssh $(DEV) '$(DEV_DIR)/scripts/sim.sh down'
+sim-status: ; ssh $(DEV) '$(DEV_DIR)/scripts/sim.sh status'
+sim-tunnel: ; ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8000:127.0.0.1:$(SIM_PORT) $(DEV)
+sim-ui:     ; cd app && ./node_modules/.bin/vite --host 127.0.0.1 --port 5173 --strictPort
+.venv-ui/bin/python:
+	python3 -m venv .venv-ui && .venv-ui/bin/pip install -q selenium==4.52.0
+sim-shots: .venv-ui/bin/python
+	.venv-ui/bin/python experiments/ui_sim.py --out sim-shots $(SIM_ARGS)
 
 dev-logs:
 	ssh $(DEV) 'cd $(DEV_DIR) && docker compose logs -f --tail 50 api app'

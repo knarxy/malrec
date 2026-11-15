@@ -22,6 +22,13 @@ A_ITEMS = list(range(1000, 1000 + N_ITEMS // 2))       # loved by group A
 B_ITEMS = list(range(1000 + N_ITEMS // 2, 1000 + N_ITEMS))
 
 
+def _item_store(rows: dict[int, dict]):
+    """An item store over `rows` alone (no tag vectors): the columns the
+    feature paths read are built from them."""
+    from malrec.recsys.items import ItemStore
+    return ItemStore(rows=rows, vec_ids=np.zeros(0, dtype=np.int64), vecs=np.zeros((0, 1)))
+
+
 def _two_tribes(n_users: int = 120, seed: int = 0):
     rng = np.random.default_rng(seed)
     users, items, scores = [], [], []
@@ -621,8 +628,7 @@ def test_risk_penalty_for_unfamiliar_genres_and_long_series(monkeypatch):
     monkeypatch.setattr(cfg, "acclaim_penalty", 0.0)
     monkeypatch.setattr(cfg, "blend_lam_max", 0.5)
 
-    from types import SimpleNamespace
-    store = SimpleNamespace(rows={
+    store = _item_store({
         1: {"mal_genres": ["Sports", "Shounen"], "num_episodes": 75},   # Ippo
         2: {"mal_genres": ["Comedy", "Seinen"], "num_episodes": 12},
         3: {"mal_genres": ["Comedy", "Kids"], "num_episodes": 60}})
@@ -735,8 +741,8 @@ def test_acclaim_penalty_hits_lift_from_acclaim_and_fades_with_evidence(monkeypa
     inner = SimpleNamespace(
         ridge=SimpleNamespace(coef_=np.array([0.5, 0.4])),
         vocab=SimpleNamespace(names=["g:Drama", "mal_mean"]),
-        rows=lambda ids: [{"mal_id": m} for m in ids if m in feats],
-        _features=lambda rows: np.array([feats[r["mal_id"]] for r in rows]))
+        _known=lambda ids: [m for m in ids if m in feats],
+        _features_ids=lambda ids, items: np.array([feats[m] for m in ids]))
     evidence = {"v": np.array([0.0, 0.0])}
     um = SimpleNamespace(mode="sized", lam=0.5, inner=inner, store=SimpleNamespace(rows={}),
                          fold=SimpleNamespace(evidence=lambda ids: evidence["v"]))
@@ -756,8 +762,8 @@ def test_predict_parts_puts_each_prediction_at_its_item():
 
     from malrec.recsys.hybrid import UserModel
     inner = SimpleNamespace(
-        rows=lambda ids: [{"mal_id": m} for m in reversed(ids) if m != 3],   # unordered, 3 unknown
-        _predict_known=lambda rows: np.array([r["mal_id"] * 10.0 for r in rows]))
+        _known=lambda ids: [m for m in reversed(ids) if m != 3],      # unordered, 3 unknown
+        _predict_known_ids=lambda ids, items: np.array([m * 10.0 for m in ids]))
     um = SimpleNamespace(inner=inner, lam=0.5,
                          stack=lambda ids: np.array([m + 0.5 for m in ids]))
     st, pe = UserModel.predict_parts(um, [1, 2, 3, 4])
@@ -1201,7 +1207,7 @@ def test_ranker_features_do_not_move_with_the_users_calibration():
                 return {"long": np.zeros(n), "disagree": a * np.full(n, 0.4),
                         "unfamiliar": np.zeros(n), "acclaim": a * np.full(n, 0.2)}
         return ltr.features(M(), terms, [0, 1, 2, 3], [1, 2, 3, 4], set(), {}, 50,
-                            SimpleNamespace(rows={}))
+                            _item_store({}))
     assert np.allclose(features_for(0.64, 2.9), features_for(1.0, 0.0))
     assert not np.allclose(features_for(0.64, 2.9)[:, 0], np.clip(0.64 * raw + 2.9, 1, 10))
 
@@ -1352,7 +1358,7 @@ def test_the_ranker_can_see_the_population_models_parts(monkeypatch):
     z = np.zeros(3)
     terms = OrderTerms(raw=np.full(3, 7.0), ok=np.ones(3, dtype=bool), shown=np.full(3, 7.0),
                        z=z, rel=z, pop=z, mix=z, risk=z, key=np.array([3.0, 2.0, 1.0]), lam=0.5)
-    X = ltr.features(M(), terms, [0, 1, 2], [1, 2, 3], set(), {}, 50, SimpleNamespace(rows={}),
+    X = ltr.features(M(), terms, [0, 1, 2], [1, 2, 3], set(), {}, 50, _item_store({}),
                      names=names)
     col = {n: X[:, k] for k, n in enumerate(names)}
     assert np.allclose(col["sig_knn"], [0.5, -0.2, 0.0])

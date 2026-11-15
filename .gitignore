@@ -5,6 +5,7 @@
 
 # python
 .venv/
+.venv-ui/
 venv/
 __pycache__/
 *.py[cod]
@@ -31,3 +32,6 @@ audit/
 
 # the candidate files of experiments/exp_dump.py
 experiments/bench/dump/
+
+# the end-to-end simulation's screenshots (make sim-shots)
+sim-shots/

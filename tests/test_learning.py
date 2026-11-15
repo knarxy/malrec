@@ -168,21 +168,27 @@ def test_the_report_counts_each_kind_of_outcome_per_tab(uid):
 
 def test_a_card_passed_over_for_days_moves_down(uid):
     """surfaces.passed_over: seen on many days without being acted on, a
-    title loses part of its order key; a few days' grace first."""
+    title loses part of its order key in the discovery tabs, after a grace of
+    PASSED_GRACE days; Safe Bets keeps its order, and its views do not count."""
     import math
 
     from malrec.config import settings
-    from malrec.surfaces import PASSED_GRACE, PASSED_SCALE, passed_over
-    for d in range(10):                                  # on screen on ten days
-        execute("INSERT INTO app_event (user_id, kind, surface, mal_id, day)"
-                " VALUES (%s, 'card_seen', 'safe_bets', 3001, current_date - %s)", (uid, d))
-    for d in range(2):                                   # two days: within the grace
-        execute("INSERT INTO app_event (user_id, kind, surface, mal_id, day)"
-                " VALUES (%s, 'card_seen', 'discover', 3002, current_date - %s)", (uid, d))
+    from malrec.surfaces import PASSED_GRACE, PASSED_SCALE, _adjusted, passed_over
+
+    def seen(mal_id, surface, days):
+        for d in range(days):
+            execute("INSERT INTO app_event (user_id, kind, surface, mal_id, day)"
+                    " VALUES (%s, 'card_seen', %s, %s, current_date - %s)",
+                    (uid, surface, mal_id, d))
+    seen(3001, "discover", PASSED_GRACE + 6)              # past the grace
+    seen(3002, "discover", PASSED_GRACE)                  # within it
+    seen(3003, "safe_bets", PASSED_GRACE + 20)            # Safe Bets' views
     got = passed_over(uid)
     pen = settings().passed_over_penalty
-    assert 3002 not in got
-    assert got[3001] == pytest.approx(-pen * (1 - math.exp(-(10 - PASSED_GRACE) / PASSED_SCALE)))
+    assert 3002 not in got and 3003 not in got
+    assert got[3001] == pytest.approx(-pen * (1 - math.exp(-6 / PASSED_SCALE)))
+    assert _adjusted("discover", uid, [], 1.0) == got
+    assert 3001 not in _adjusted("safe_bets", uid, [], 1.0)
 
 
 def test_the_report_compares_each_tab_around_the_last_change(monkeypatch):

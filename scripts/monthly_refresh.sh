@@ -49,6 +49,7 @@ if [ -n "$DRY_RUN" ]; then
     fit=$(lab sh -c 'malrec population fit --dry-run --gate-user "${MALREC_USER:?set MALREC_USER in .env}"')
 else
     lab malrec sync cf-refresh
+    lab malrec aggregates          # the sample changed: the quiz and sequel deltas follow
     # before the fit, so the new model is trained on current AniList data;
     # AniList being down only costs this month's refresh
     if al=$(lab malrec sync anilist-refresh --scope all); then

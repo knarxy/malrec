@@ -175,8 +175,8 @@ def explain(mal_id: int, v: Approved, user: str | None = None, surface: str = "d
                * float(cand["novelty"]))
         bonus, pop_b = float(cand["bonus"] or 0.0), float(cand["pop_bonus"] or 0.0)
         risk = float(cand["risk"] or 0.0)
-        from .surfaces import known_already, passed_over
-        passed = passed_over(uid).get(mal_id, 0.0)
+        from .surfaces import PASSED_TABS, known_already, passed_over
+        passed = passed_over(uid).get(mal_id, 0.0) if surface in PASSED_TABS else 0.0
         known = 0.0
         if surface == "safe_bets" and settings().known_penalty > 0:
             a = one("SELECT mal_popularity, season_year FROM anime WHERE mal_id=%s", (mal_id,))

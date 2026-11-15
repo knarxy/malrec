@@ -13,6 +13,7 @@ and the taste model orders them.
 """
 from __future__ import annotations
 
+import bisect
 import logging
 import math
 from collections import Counter
@@ -64,7 +65,8 @@ AGE_MIN_ENTRIES = 10           # fewer dated titles: no era balance
 
 
 def age_bucket(age: float) -> int:
-    return int(np.searchsorted(AGE_EDGES, max(age, 0.0), side="right"))
+    # np.searchsorted(AGE_EDGES, ..., side="right") for one value
+    return bisect.bisect_right(AGE_EDGES, max(age, 0.0))
 
 
 @dataclass

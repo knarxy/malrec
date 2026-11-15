@@ -780,6 +780,12 @@ packaging==26.3 \
     # via
     #   pip-audit
     #   pip-requirements-parser
+pgvector==0.5.1 \
+    --hash=sha256:94998a54b801b1075d623b8fa677fcb8210a7977b88f8e2203ab115c155af2e4 \
+    --hash=sha256:ec5bcd5ffaefe6ecb2dcc9564ca921d284564b969183bc837a144604773af8ea
+    # via
+    #   -c requirements.lock
+    #   malrec (pyproject.toml)
 pip==26.2.1 \
     --hash=sha256:71138adf1f4ca900cdb7d289c21b7494329f2332b6d85f0e1c42108c0384ed3e \
     --hash=sha256:f6ad667e89a1fe78046c8f13232b247200f5258d7828f3f7883d660878e0813f

@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, LiteralString, cast
 
+import numpy as np
 import psycopg
 import psycopg.types.json
 from psycopg.rows import DictRow, TupleRow, dict_row, tuple_row
@@ -91,6 +92,35 @@ def stream(sql: str, params: Any = None, batch: int = 50_000) -> Iterator[TupleR
         cur.itersize = batch
         cur.execute(trusted_sql(sql), params)
         yield from cur
+
+
+_COPY_SIGNATURE = b"PGCOPY\n\xff\r\n\x00"
+
+
+def copy_columns(sql: str, fields: list[tuple[str, str]]) -> dict[str, np.ndarray]:
+    """The rows of a query as numpy columns, through COPY's binary format
+    read as one record array - for millions of rows, which as Python
+    objects take most of the time to make. Every column fixed-width and
+    never NULL; `fields` gives each its name and big-endian type in order
+    (">i4" integer, ">i2" smallint, ">f8" double precision)."""
+    rec_t = np.dtype([("n", ">i2")] + [x for name, t in fields
+                                         for x in ((f"_len_{name}", ">i4"), (name, t))])
+    buf = bytearray()
+    with conn() as c, c.cursor() as cur, cur.copy(
+            trusted_sql(f"COPY ({sql}) TO STDOUT (FORMAT binary)")) as copy:
+        for chunk in copy:
+            buf += chunk
+    if bytes(buf[:11]) != _COPY_SIGNATURE:
+        raise ValueError("copy_columns: not a binary COPY stream")
+    start = 19 + int.from_bytes(buf[15:19], "big")          # the header and its extension
+    body = memoryview(buf)[start:len(buf) - 2]               # a field count of -1 ends it
+    if len(body) % rec_t.itemsize:
+        raise ValueError("copy_columns: rows of another width than `fields` (a NULL?)")
+    rec = np.frombuffer(body, dtype=rec_t)
+    if not ((rec["n"] == len(fields)).all()
+            and all((rec[f"_len_{name}"] == np.dtype(t).itemsize).all() for name, t in fields)):
+        raise ValueError("copy_columns: rows of another layout than `fields` (a NULL?)")
+    return {name: rec[name].astype(np.dtype(t).newbyteorder("=")) for name, t in fields}
 
 
 def require_one(sql: str, params: Any = None) -> dict:

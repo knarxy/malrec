@@ -173,6 +173,7 @@ input {
   width: 100%;
 }
 input:focus { outline: 2px solid var(--accent); outline-offset: 0; border-color: var(--accent); }
+input[type="search"] { -webkit-appearance: none; appearance: none; }
 
 select {
   font: inherit; font-size: 14px; color: var(--text); background: var(--field);
@@ -516,6 +517,12 @@ img.avatar { object-fit: cover; background: var(--surface-2); }
 .results .t { font-size: 14px; line-height: 1.3; font-weight: 600; }
 .results .s { font-size: 12.5px; color: var(--muted); }
 
+/* "Is it for you?" - a looked-up title's one-line answer above the two voices */
+.whypanel .verdict {
+  margin: 0 0 12px; padding: 10px 12px; border-radius: var(--radius);
+  background: var(--surface-2); border-left: 3px solid var(--accent); font-size: 15px; line-height: 1.45;
+}
+
 .chips { display: flex; flex-wrap: wrap; gap: 4px; }
 .chip {
   font-size: 13px; padding: 1px 8px; border-radius: 3px;
@@ -524,8 +531,24 @@ img.avatar { object-fit: cover; background: var(--surface-2); }
 .chip.gem { border-color: var(--warn); color: var(--warn); }
 .chip.muted { opacity: .7; font-style: italic; }
 
+/* the search on a phone: behind the bar's button, then a full-width row over
+   the bar with its results below; 16px text so iOS does not zoom on focus */
+.search-open { display: none; }
 @media (max-width: 720px) {
-  .searchbox { display: none; }
+  .search-open { display: inline-flex; }
+  .searchbox:not(.open) { display: none; }
+  .topbar .searchbox.open {
+    position: fixed; top: 0; left: 0; right: 0; z-index: 40; margin: 0;
+    display: flex; align-items: center; gap: 6px; width: auto;
+    min-height: 56px; padding: 8px 8px 8px 12px;
+    background: var(--surface); border-bottom: 1px solid var(--line);
+  }
+  .topbar .searchbox.open input { flex: 1; min-width: 0; font-size: 16px; padding: 9px 12px; }
+  .searchbox.open .results {
+    position: fixed; top: 56px; left: 0; right: 0; max-height: calc(100dvh - 56px);
+    border-radius: 0; border-left: 0; border-right: 0;
+  }
+  .searchbox.open .results button { padding: 10px 14px; min-height: 56px; }
   .tabs { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; margin-inline: -16px; padding-inline: 16px; }
   .tabs::-webkit-scrollbar { display: none; }
   .tab { min-height: 40px; }

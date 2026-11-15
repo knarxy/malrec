@@ -101,6 +101,10 @@ def _staff_tokens(r: dict) -> list[str]:
 
 
 def _cat_tokens(r: dict) -> list[str]:
+    return cat_tokens(r, settings().content_staff)
+
+
+def cat_tokens(r: dict, staff: bool) -> list[str]:
     toks = [f"g:{g}" for g in (r.get("mal_genres") or [])]
     toks += [f"st:{s}" for s in (r.get("mal_studios") or [])]
     toks += [f"src:{r.get('source')}", f"mt:{r.get('media_type')}", f"rt:{r.get('rating')}"]
@@ -109,9 +113,18 @@ def _cat_tokens(r: dict) -> list[str]:
                           else "27-60" if e <= 60 else "60+"))
     if r.get("season_year"):
         toks.append(f"dec:{int(r['season_year']) // 5 * 5}")
-    if settings().content_staff:
+    if staff:
         toks += _staff_tokens(r)
     return toks
+
+
+def vectorise_numeric(r: dict) -> tuple[float, float, float, float, float]:
+    """The consensus block of a vectorise() row (mal_mean ... al_log_favs)."""
+    return ((r.get("mal_mean") or 7.5) - 7.5,
+            math.log10(max(r.get("mal_popularity") or 5000, 1)) - 3,
+            math.log10(max(r.get("mal_num_scoring_users") or 1000, 1)) - 4,
+            ((r.get("al_average_score") or 75) - 75) / 10.0,
+            math.log10(max(r.get("al_favourites") or 10, 1)) - 2)
 
 
 CATALOG_SQL = """
@@ -206,11 +219,7 @@ def vectorise(rows: list[dict], vocab: Vocabulary) -> np.ndarray:
             j = ti.get(name)
             if j is not None:
                 X[i, off_tag + j] = rank / 100.0
-        X[i, off_num + 0] = (r.get("mal_mean") or 7.5) - 7.5
-        X[i, off_num + 1] = math.log10(max(r.get("mal_popularity") or 5000, 1)) - 3
-        X[i, off_num + 2] = math.log10(max(r.get("mal_num_scoring_users") or 1000, 1)) - 4
-        X[i, off_num + 3] = ((r.get("al_average_score") or 75) - 75) / 10.0
-        X[i, off_num + 4] = math.log10(max(r.get("al_favourites") or 10, 1)) - 2
+        X[i, off_num:off_num + 5] = vectorise_numeric(r)
         if use_aff:
             X[i, off_num + 5] = r.get("aff_mal") or 0.0
             X[i, off_num + 6] = r.get("aff_anilist") or 0.0
@@ -219,6 +228,50 @@ def vectorise(rows: list[dict], vocab: Vocabulary) -> np.ndarray:
         X[i, off_num + 9] = r.get("tag_cosine") or 0.0
         for k, key in enumerate(vocab.extra):
             X[i, off_num + 10 + k] = r.get(key) or 0.0
+    return X
+
+
+def _or_zero(v: np.ndarray) -> np.ndarray:
+    """`x or 0.0` per value: -0.0 becomes 0.0, NaN stays."""
+    return np.where(v == 0, 0.0, v)
+
+
+def vectorise_store(store, ids: list[int], vocab: Vocabulary, tag_cosine: np.ndarray,
+                    staff_aff: np.ndarray | None = None) -> np.ndarray:
+    """vectorise(store.user_rows(ids, taste, staff_aff), vocab) without the
+    rows, for `ids` the store knows: the title side from the store's columns
+    (ItemStore.content), the user side - each id's tag cosine, its staff
+    affinity - given; the other user columns are 0 there. The same matrix
+    to the bit (tests/test_fast_features.py), without a dict per title."""
+    from .recsys.items import _USER_KEYS
+    n = len(ids)
+    X = np.zeros((n, vocab.width), dtype=np.float64)
+    if not n:
+        return X
+    pos = store.positions(ids)
+    off_tag = len(vocab.cats)
+    off_num = off_tag + len(vocab.tags)
+    for table, cols, off in ((store.tokens(settings().content_staff), vocab.cats, 0),
+                             (store.tags(), vocab.tags, off_tag)):
+        col = np.full(len(table.names), -1, dtype=np.intp)
+        for j, t in enumerate(cols):
+            g = table.names.get(t)
+            if g is not None:
+                col[g] = j
+        row, tok, val = table.gather(pos)
+        c = col[tok]
+        keep = c >= 0
+        X[row[keep], off + c[keep]] = 1.0 if val is None else val[keep]
+    X[:, off_num:off_num + 5] = store.content().num[pos]
+    X[:, off_num + 9] = _or_zero(tag_cosine)
+    for k, key in enumerate(vocab.extra):
+        if key == "tag_cosine":
+            X[:, off_num + 10 + k] = _or_zero(tag_cosine)
+        elif key == "staff_aff":
+            if staff_aff is not None:
+                X[:, off_num + 10 + k] = _or_zero(staff_aff)
+        elif key not in _USER_KEYS:
+            X[:, off_num + 10 + k] = store.extra_column(key)[pos]
     return X
 
 

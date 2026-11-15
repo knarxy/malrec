@@ -80,25 +80,30 @@ class CfColumns:
         return out
 
 
-def load_cf_columns() -> CfColumns:
-    """The sample, streamed from the database into columns."""
-    from array import array
+CF_COLUMNS_SQL = """
+    SELECT r.user_id, r.mal_id, r.score,
+           coalesce(extract(epoch FROM coalesce(r.finished_at::timestamptz, r.updated_at))::float8,
+                    'NaN')
+      FROM cf_rating r JOIN cf_user u ON u.id = r.user_id
+     WHERE u.state = 'done'
+     ORDER BY r.user_id, extract(epoch FROM coalesce(r.finished_at::timestamptz, r.updated_at)),
+              r.mal_id"""
+CF_COLUMNS = [("user", ">i4"), ("mal_id", ">i4"), ("score", ">i2"), ("at", ">f8")]
 
-    from ..db import stream
-    cols = (array("i"), array("i"), array("b"), array("d"))
-    nan = float("nan")
-    for u, m, sc, a in stream("""
-        SELECT r.user_id, r.mal_id, r.score,
-               extract(epoch FROM coalesce(r.finished_at::timestamptz, r.updated_at))::float8
-          FROM cf_rating r JOIN cf_user u ON u.id = r.user_id
-         WHERE u.state = 'done'
-         ORDER BY r.user_id, 4, r.mal_id"""):
-        cols[0].append(u)
-        cols[1].append(m)
-        cols[2].append(sc)
-        cols[3].append(nan if a is None else a)
-    return CfColumns(np.frombuffer(cols[0], dtype=np.int32), np.frombuffer(cols[1], dtype=np.int32),
-                     np.frombuffer(cols[2], dtype=np.int8), np.frombuffer(cols[3], dtype=np.float64))
+
+def load_cf_columns() -> CfColumns:
+    """The sample, copied from the database in binary straight into columns
+    (db.copy_columns; a missing date comes as NaN): the columns the row
+    stream used to fill, to the bit (experiments/exp_speed.py), without a
+    Python object per row."""
+    from ..db import copy_columns
+    cols = copy_columns(CF_COLUMNS_SQL, CF_COLUMNS)
+    score = cols["score"]
+    if len(score) and (score.min() < -128 or score.max() > 127):
+        raise ValueError("load_cf_columns: a score outside int8")
+    at = cols["at"]
+    at[np.isnan(at)] = np.nan                  # the NaN Python's float("nan") is
+    return CfColumns(cols["user"], cols["mal_id"], score.astype(np.int8), at)
 
 
 def user_listed(user_id: int, cutoff: dt.datetime | None = None,
@@ -271,13 +276,15 @@ def fit_size_calibration(pop: PopulationModel, stacker, store: ItemStore,
             and r.get("status") != "not_yet_aired"]
     from ..uncertainty import coverage, residual_quantiles
     out = []
+    from . import parallel
     for n in sizes:
         preds, truth, top_p, top_t = [], [], [], []
         owner: list[int] = []            # which user each pair came from
-        uidx = 0
         scored_pool = 0
         # stable order and per-user draws: the same user gets the same
-        # split and subset in every refit
+        # split and subset in every refit; the fits run on
+        # config.train_workers processes (recsys/parallel.py), taken in order
+        work = []
         for u, ratings in sorted(users.items(), key=lambda kv: unit_hash("cal", seed, kv[0])):
             if len(ratings) < n + 8:
                 continue
@@ -286,29 +293,17 @@ def fit_size_calibration(pop: PopulationModel, stacker, store: ItemStore,
             if len(train) < n:
                 continue
             tr = [train[i] for i in rng.permutation(len(train))[:n]]
-            share = series_weights(m for m, _, _ in tr)
-            ex = [Example(m, sc, recency_weight(a, cutoff) * share.get(m, 1.0), a)
-                  for m, sc, a in tr]
-            um = fit_user(pop, stacker, store, ex, [],
-                          mode=blend_mode(len(ex)) if mode != "personal" else "sized",
-                          blend_of="personal", **blend_opts())
-            items = [m for m, _, _ in test]
-            p = um.predict(items)
-            ok = ~np.isnan(p)
-            t = np.array([sc for _, sc, _ in test])
-            preds.extend(p[ok].tolist())
-            truth.extend(t[ok].tolist())
-            uidx += 1
-            owner.extend([uidx] * int(ok.sum()))
-            if scored_pool < TOP_CAL_USERS:
-                scored_pool += 1
-                own = {m for m, _, _ in ratings}
-                pp = um.predict([m for m in pool if m not in own])
-                pp = pp[~np.isnan(pp)]
-                if len(pp) >= TOP_K:
-                    top = ok & (np.nan_to_num(p, nan=-1e9) >= np.sort(pp)[-TOP_K])
-                    top_p.extend(p[top].tolist())
-                    top_t.extend(t[top].tolist())
+            # the first TOP_CAL_USERS have their whole pool scored
+            whole = scored_pool < TOP_CAL_USERS
+            scored_pool += whole
+            work.append((tr, test, cutoff, {m for m, _, _ in ratings} if whole else None))
+        for uidx, (p, t, tp, tt) in enumerate(
+                parallel.run(_calibration_user, work, (pop, stacker, store, mode, pool)), 1):
+            preds.extend(p)
+            truth.extend(t)
+            owner.extend([uidx] * len(p))
+            top_p.extend(tp)
+            top_t.extend(tt)
         if len(preds) < 200:
             continue
         cal = calibration_from(preds, truth)
@@ -334,6 +329,31 @@ def fit_size_calibration(pop: PopulationModel, stacker, store: ItemStore,
         out.append(row)
         log.info("size calibration n=%d: %s", n, out[-1])
     return out
+
+
+def _calibration_user(state, w) -> tuple[list, list, list, list]:
+    """One user of fit_size_calibration: their model fitted on the drawn
+    ratings; its predictions and the truth where it predicts; and those that
+    would have made their top TOP_K, when `own` (their whole list) is given."""
+    pop, stacker, store, mode, pool = state
+    tr, test, cutoff, own = w
+    share = series_weights(m for m, _, _ in tr)
+    ex = [Example(m, sc, recency_weight(a, cutoff) * share.get(m, 1.0), a) for m, sc, a in tr]
+    um = fit_user(pop, stacker, store, ex, [],
+                  mode=blend_mode(len(ex)) if mode != "personal" else "sized",
+                  blend_of="personal", **blend_opts())
+    items = [m for m, _, _ in test]
+    p = um.predict(items)
+    ok = ~np.isnan(p)
+    t = np.array([sc for _, sc, _ in test])
+    top_p, top_t = [], []
+    if own is not None:
+        pp = um.predict([m for m in pool if m not in own])
+        pp = pp[~np.isnan(pp)]
+        if len(pp) >= TOP_K:
+            top = ok & (np.nan_to_num(p, nan=-1e9) >= np.sort(pp)[-TOP_K])
+            top_p, top_t = p[top].tolist(), t[top].tolist()
+    return p[ok].tolist(), t[ok].tolist(), top_p, top_t
 
 
 def size_quantiles(table: list[dict] | None, n: int) -> list[float] | None:

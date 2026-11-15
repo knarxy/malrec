@@ -27,17 +27,15 @@ ASK_POOL = 1500
 _lock = threading.Lock()
 _stats: dict = {"at": 0.0, "ask": [], "prop": {}, "info": {}}
 
+# cf_title_spread: per title the sampled lists holding it and its scores'
+# spread around each rater's mean (db/migrations/033_aggregates.sql, refreshed
+# by `malrec aggregates`); computed here it took 18 s inside a request
 STATS_SQL = """
-    WITH um AS (SELECT user_id, avg(score) m FROM cf_rating WHERE score > 0 GROUP BY user_id),
-    lists AS (SELECT mal_id, count(*) n FROM cf_rating GROUP BY mal_id),
-    spread AS (SELECT r.mal_id, stddev_pop(r.score - um.m) sd, count(*) k
-                 FROM cf_rating r JOIN um USING (user_id) WHERE r.score > 0 GROUP BY r.mal_id)
-    SELECT l.mal_id, l.n, s.sd
-      FROM lists l JOIN spread s USING (mal_id)
-      JOIN anime a ON a.mal_id = l.mal_id
+    SELECT s.mal_id, s.n, s.sd
+      FROM cf_title_spread s JOIN anime a ON a.mal_id = s.mal_id
      WHERE s.k >= 30 AND format_class(a.media_type) = 'main'
        AND coalesce(a.nsfw, 'white') = 'white' AND a.status <> 'not_yet_aired'
-     ORDER BY l.n DESC LIMIT %s
+     ORDER BY s.n DESC LIMIT %s
 """
 
 

@@ -234,6 +234,15 @@ def eval_lists_cmd(cut: str = typer.Option(..., help="the change's date, e.g. 20
     typer.echo(json.dumps(list_outcomes(when, surface, top, days), indent=2, default=str))
 
 
+@app.command("aggregates")
+def aggregates_cmd() -> None:
+    """Refresh the sample's materialized aggregates (quiz, sequel deltas) -
+    after the monthly cf-refresh and nightly (malrec.aggregates)."""
+    _setup(verbose=False)
+    from .aggregates import refresh
+    typer.echo(json.dumps(refresh()))
+
+
 @sync_app.command("franchises")
 def sync_franchises() -> None:
     """Recompute series and franchises from the relations (recsys/series.py)."""
@@ -523,7 +532,7 @@ def notify_nightly() -> None:
 
 
 @notify_app.command("job-failed")
-def notify_job_failed(job: str = typer.Option(..., help="backup, list_sync, monthly or weekly")
+def notify_job_failed(job: str = typer.Option(..., help="backup, list_sync, aggregates, monthly or weekly")
                       ) -> None:
     """Mail that a scheduled job failed; the tail of its log comes on stdin."""
     import sys

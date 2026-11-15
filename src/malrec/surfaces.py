@@ -299,18 +299,10 @@ def continuation_order(final: list[float], start: list, rule: str, today: dt.dat
 SEQUEL_SHRINK = 20.0
 _deltas: dict = {"at": 0.0, "value": None}
 
-DELTAS_SQL = """
-    WITH pr AS (
-        SELECT r.src AS p, r.dst AS s FROM relation r
-          JOIN anime a ON a.mal_id = r.src JOIN anime b ON b.mal_id = r.dst
-         WHERE r.relation_type = 'sequel'
-           AND format_class(a.media_type) = 'main' AND format_class(b.media_type) = 'main')
-    SELECT pr.p, pr.s, sum(cs.score - cp.score)::float AS total, count(*) AS n
-      FROM pr
-      JOIN cf_rating cp ON cp.mal_id = pr.p AND cp.score > 0
-      JOIN cf_rating cs ON cs.user_id = cp.user_id AND cs.mal_id = pr.s AND cs.score > 0
-     GROUP BY pr.p, pr.s
-"""
+# sequel_delta: per main-format prequel -> sequel pair the score change over
+# the sampled users who rated both (db/migrations/033_aggregates.sql,
+# refreshed nightly by `malrec aggregates`); computed here it took 38 s
+DELTAS_SQL = "SELECT p, s, total, n FROM sequel_delta"
 
 
 def sequel_deltas() -> dict:
@@ -450,8 +442,14 @@ def sequel_ids() -> frozenset[int]:
 # of its order key, so the top of a tab turns over ("impression
 # discounting"); it is an ordering effect only - nothing is learned about
 # the user's taste from it, and it fades as the days leave the window.
-PASSED_GRACE = 3        # days on screen before it starts to count
-PASSED_SCALE = 4.0      # then 1 - exp(-(days - grace) / scale) of the penalty
+# Not in Safe Bets, and far gentler than at first (2026-11-15, the owner):
+# the best predicted picks stay on top until they are acted on, and the
+# discovery tabs turn over slowly - from ten days on screen, at most 0.3
+# points (passed_over_penalty), where three days and a full point had the
+# lists reshuffle every day.
+PASSED_TABS = tuple(t for t in RERANKED if t != "safe_bets")
+PASSED_GRACE = 10       # days on screen before it starts to count
+PASSED_SCALE = 7.0      # then 1 - exp(-(days - grace) / scale) of the penalty
 PASSED_WINDOW = 90      # days of views that count
 
 PASSED_SQL = """
@@ -466,14 +464,15 @@ PASSED_SQL = """
 
 def passed_over(user_id: int) -> dict[int, float]:
     """Order-key adjustment (negative points) per title the user has seen on
-    more than PASSED_GRACE days in the discovery tabs without acting on it;
-    a title they acted on has left those tabs, so every one still there
-    counts. Empty when passed_over_penalty is 0."""
+    more than PASSED_GRACE days in PASSED_TABS without acting on it; a title
+    they acted on has left those tabs, so every one still there counts.
+    Empty when passed_over_penalty is 0. For PASSED_TABS only: Safe Bets
+    keeps its order."""
     import math
     pen = settings().passed_over_penalty
     if pen <= 0:
         return {}
-    rows = query(PASSED_SQL, (user_id, list(RERANKED), PASSED_WINDOW, PASSED_GRACE))
+    rows = query(PASSED_SQL, (user_id, list(PASSED_TABS), PASSED_WINDOW, PASSED_GRACE))
     return {r["mal_id"]: -pen * (1.0 - math.exp(-(r["days"] - PASSED_GRACE) / PASSED_SCALE))
             for r in rows}
 
@@ -503,9 +502,9 @@ def known_already(titles, share: float, ref_year: int) -> dict[int, float]:
 
 
 def _adjusted(surface: str, user_id: int, titles, share: float) -> dict[int, float]:
-    """What a tab's rerank adds to some titles' keys: passed_over, and in
-    Safe Bets known_already."""
-    adjust = passed_over(user_id)
+    """What a tab's rerank adds to some titles' keys: passed_over (not in
+    Safe Bets), and in Safe Bets known_already."""
+    adjust = passed_over(user_id) if surface in PASSED_TABS else {}
     if surface == "safe_bets" and settings().known_penalty > 0:
         known = known_already(titles, share, dt.datetime.now(dt.UTC).year)
         adjust = {m: adjust.get(m, 0.0) + known.get(m, 0.0) for m in {*adjust, *known}}

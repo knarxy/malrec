@@ -325,6 +325,7 @@ function Main({ lang, setLangState }: { lang: Lang; setLangState: (l: Lang) => v
   const [note, setNote] = useState('')
   const [profile, setProfile] = useState<Profile | null>(null)
   const [detail, setDetail] = useState<Recommendation | null>(null)
+  const [searchOpen, setSearchOpen] = useState(false)     // the phone layout's search row
   const [tag, setTag] = useState<string | null>(null)
   const [tagOnTop, setTagOnTop] = useState(false)
   const openTag = useCallback((t: string) => { setTag(t); setTagOnTop(true) }, [])
@@ -593,10 +594,18 @@ function Main({ lang, setLangState }: { lang: Lang; setLangState: (l: Lang) => v
       <header className="topbar">
         <div className="wrap topbar-inner">
           <span className="brand">mal<span>rec</span></span>
-          <SearchBox onOpen={(id) => {
+          <SearchBox open={searchOpen} onClose={() => setSearchOpen(false)} onOpen={(id) => {
             api.animeFor(id, user).then((r) => openDetail(r, 'search')).catch(() => {})
           }} />
           <span className="spacer" />
+          {/* a phone's way to the search (styles.css shows it below 720px) */}
+          <button className="bar-btn icon-btn search-open" aria-label={t('Search the catalogue…')}
+                  onClick={() => setSearchOpen(true)}>
+            <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none"
+                 stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
+              <circle cx="10.5" cy="10.5" r="6.5" /><path d="M15.5 15.5 21 21" />
+            </svg>
+          </button>
           {isOwn && (
             <button className="bar-btn" onClick={startSync} disabled={syncWait > 0 || refresh !== null}
                     title={syncWait > 0 ? t('sync.wait', { s: syncWait }) : t('sync.title')}>

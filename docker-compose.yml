@@ -33,14 +33,46 @@ services:
       retries: 20
     command:
       - postgres
+      # the whole database (2 GB with its indexes, 2026-11-14) fits in the
+      # 3 GB: a quarter of it buffers, the rest the kernel's page cache, which
+      # effective_cache_size tells the planner. At 256 MB in 2 GB cf_rating
+      # alone (1.4 GB) could not stay and was read again and again
       - -c
-      - shared_buffers=256MB
+      - shared_buffers=768MB
+      - -c
+      - effective_cache_size=2560MB
       - -c
       - work_mem=32MB
       - -c
+      - maintenance_work_mem=256MB
+      # bitmap scans may read ahead on the virtual disk. random_page_cost
+      # stays at 4: at 1.1 the planner read cf_rating's 9 million scored rows
+      # through cf_rating_item_idx instead of scanning it - the quiz's spread
+      # 8.7 s -> 30 s (the rows of one title lie all over the table)
+      - -c
+      - effective_io_concurrency=64
+      - -c
       - max_parallel_workers_per_gather=2
+      # what the queries cost (pg_stat_statements, migration 031) and where
+      # time goes: statements from 500 ms and every temp file in the log,
+      # without their parameters (usernames, sealed tokens) (2026-11-14)
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - track_io_timing=on
+      - -c
+      - log_min_duration_statement=500
+      - -c
+      - log_temp_files=0
+      - -c
+      - log_parameter_max_length=0
+      - -c
+      - log_parameter_max_length_on_error=0
     cpus: ${DB_CPUS:-2}
-    mem_limit: ${DB_MEM:-2g}
+    mem_limit: ${DB_MEM:-3g}
+    # parallel workers share their hash tables in /dev/shm: Docker's 64 MB is
+    # less than two workers' work_mem can ask for (within mem_limit, used on demand)
+    shm_size: 256m
 
   api:
     build: .
@@ -212,6 +244,9 @@ services:
       OMP_NUM_THREADS: ${LAB_THREADS:-4}
       OPENBLAS_NUM_THREADS: ${LAB_THREADS:-4}
       MKL_NUM_THREADS: ${LAB_THREADS:-4}
+      # the per-user training loops on one process per CPU (recsys/parallel.py;
+      # the same results at any number)
+      TRAIN_WORKERS: ${LAB_CPUS:-4}
       # the same set order every run, so a tie can never break differently
       # from one benchmark run of the same code to the next
       PYTHONHASHSEED: "0"

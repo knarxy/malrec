@@ -18,6 +18,7 @@ someone with eleven ratings.
 from __future__ import annotations
 
 import logging
+import weakref
 from dataclasses import dataclass
 
 import numpy as np
@@ -36,6 +37,30 @@ class CFParams:
     mf_rank: int = 32
     mf_reg: float = 8.0
     mf_iters: int = 12
+
+
+# per model, its id -> position maps as lookup arrays (positions())
+_luts: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def positions(model, attr: str, ids) -> np.ndarray:
+    """`getattr(model, attr).get(x, -1)` for each id, through a lookup array
+    built once per model and map - the same int64 positions as the dict
+    lookup per id, without it."""
+    per = _luts.setdefault(model, {})
+    mapping = getattr(model, attr)
+    hit = per.get(attr)
+    if hit is None or hit[1] is not mapping:
+        keys = np.fromiter(mapping.keys(), dtype=np.int64, count=len(mapping))
+        lut = np.full(int(keys.max()) + 1 if len(keys) else 0, -1, dtype=np.int64)
+        lut[keys] = np.fromiter(mapping.values(), dtype=np.int64, count=len(mapping))
+        per[attr] = hit = (lut, mapping)
+    lut = hit[0]
+    a = np.asarray(ids, dtype=np.int64).reshape(-1)
+    out = np.full(len(a), -1, dtype=np.int64)
+    ok = (a >= 0) & (a < len(lut))
+    out[ok] = lut[a[ok]]
+    return out
 
 
 class PopulationModel:
@@ -262,7 +287,7 @@ class FoldIn:
         requested items; zeros for items the population model does not know."""
         m = self.model
         n = len(mal_ids)
-        idx = np.array([m.index.get(x, -1) for x in mal_ids])
+        idx = positions(m, "index", mal_ids)
         known = idx >= 0
         out = {k: np.zeros(n) for k in ("bias", "knn", "mf", "support", "known", "rel")}
         out["known"] = known.astype(float)
@@ -293,7 +318,7 @@ class FoldIn:
         out = np.zeros(len(mal_ids))
         if not len(self.J):
             return out
-        idx = np.array([m.index.get(x, -1) for x in mal_ids])
+        idx = positions(m, "index", mal_ids)
         known = idx >= 0
         if known.any():
             out[known] = np.abs(m.fitted_sim()[idx[known]][:, self.J]) @ self.w
@@ -312,7 +337,11 @@ class FoldIn:
             if k is not None:
                 x[k] = max(w, 0.0)
         s = E.T @ x
-        return np.array([s[idx[x_]] if x_ in idx else np.nan for x_ in mal_ids], dtype=float)
+        out = np.full(len(mal_ids), np.nan)
+        k = positions(m, "ease_index", mal_ids)
+        ok = k >= 0
+        out[ok] = s[k[ok]]
+        return out
 
 
 def knn_contributors(fold: FoldIn, mal_id: int, top: int = 3) -> list[tuple[int, float]]:

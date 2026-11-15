@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useRef, useState } from 'react'
+import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import {
   api, ApiError, type Breakdown, type Evidence, type Filters,
   type Recommendation, type SearchHit, type SimilarHit,
@@ -333,12 +333,16 @@ function EvidenceLines({ items }: { items: Evidence[] }) {
 /** "Why this?" as two voices: what your preferences say, what viewers with
  *  your taste say, how the two are weighed into the shown score, and what
  *  moves the title within its list. */
-function WhyPanel({ user, mal_id, surface, rank }: {
+function WhyPanel({ user, mal_id, surface, rank, rated }: {
   user: string; mal_id: number; surface: string; rank: number
+  rated: number | null           // the user's own score for the title, if any
 }) {
   const { t } = useI18n()
   const [b, setB] = useState<Breakdown | null | undefined>(undefined)
   const onList = rank > 0
+  // opened from search, a tag or similar titles: the user looked it up, nothing
+  // recommended it - the panel answers "is it for me?" instead of "why this?"
+  const browsed = !onList
 
   useEffect(() => {
     let alive = true
@@ -380,8 +384,15 @@ function WhyPanel({ user, mal_id, surface, rank }: {
     </li>
   )
 
+  // a looked-up title the user has not rated: where the estimate sits against
+  // their own average (a rated one shows its score and the estimate above)
+  const lead = b.shown - b.your_mean
+  const verdict = t(lead >= 1 ? 'why2.v_up2' : lead >= 0.4 ? 'why2.v_up' : lead <= -1 ? 'why2.v_down2'
+      : lead <= -0.4 ? 'why2.v_down' : 'why2.v_even', { p: b.shown.toFixed(1), m: b.your_mean.toFixed(2) })
+
   return (
     <div className="whypanel">
+      {browsed && !rated && <p className="verdict">{verdict}</p>}
       <div className={`voices${b.personal === null ? ' single' : ''}`}>
         {b.personal !== null && (
           <div className="voice you">
@@ -396,7 +407,12 @@ function WhyPanel({ user, mal_id, surface, rank }: {
           <VoiceReasons side={b.sides?.population} extra={fans} />
         </div>
       </div>
-      {b.personal !== null && against && <p className="ev-against">{t('why2.ev_against')}</p>}
+      {b.personal !== null && against && (
+        <p className="ev-against">
+          {t(!browsed ? 'why2.ev_against'
+            : b.population > b.personal ? 'why2.ev_against_browse' : 'why2.ev_against_only')}
+        </p>
+      )}
       {b.personal !== null && evidence.length > 0 && <p className="ev-note">{t('why2.ev_note')}</p>}
 
       <div className="weigh">
@@ -486,6 +502,9 @@ export function Details({
   }, [item.mal_id])
 
   const predicted = Number.isFinite(item.predicted_score) && !unaired(item) ? item.predicted_score : null
+  const rated = score > 0 ? score : null
+  // opened from search, a tag or similar titles rather than from a tab
+  const browsed = !(item.rank > 0)
 
   return (
     <div className="drawer-bg" onClick={onClose}>
@@ -497,10 +516,15 @@ export function Details({
         )}
 
         <div className="drawer-hero">
-          <div className="hero-score">{predicted === null ? '—' : predicted.toFixed(1)}</div>
+          <div className="hero-score">{rated ?? (predicted === null ? '—' : predicted.toFixed(1))}</div>
           <div>
-            <div className="k">{t('Predicted for you')}</div>
-            {!unaired(item) && <Likely item={item} />}
+            <div className="k">{rated ? t('hero.your_rating') : t('Predicted for you')}</div>
+            {rated
+              ? predicted !== null && <div className="likely">{t('hero.predicted', { p: predicted.toFixed(1) })}</div>
+              : !unaired(item) && <Likely item={item} />}
+            {!rated && browsed && item.list_status && (
+              <div className="likely">{t('hero.on_list', { s: t(`status.${item.list_status}`) })}</div>
+            )}
           </div>
         </div>
 
@@ -530,8 +554,8 @@ export function Details({
 
         <Why reasons={item.reasons ?? []} />
 
-        <h3 className="section-h">{t('Why this?')}</h3>
-        <WhyPanel user={user} mal_id={item.mal_id} surface={surface} rank={item.rank} />
+        <h3 className="section-h">{t(!browsed ? 'Why this?' : rated ? 'why.h_rated' : 'why.h_browse')}</h3>
+        <WhyPanel user={user} mal_id={item.mal_id} surface={surface} rank={item.rank} rated={rated} />
 
         {item.synopsis && (
           <>
@@ -647,11 +671,22 @@ export function Controls({ filters, onFilters }: {
   )
 }
 
-export function SearchBox({ onOpen }: { onOpen: (mal_id: number) => void }) {
+/** The catalogue search. Inline in the top bar on a wide screen; on a phone
+ *  behind the bar's search button (`open`), as a full-width row over the bar
+ *  with its results below. The results close on Escape, on a tap or click
+ *  outside, or once one is picked - not on blur: on a touch screen the field
+ *  can lose focus before the tap on a result arrives. */
+export function SearchBox({ onOpen, open = false, onClose }: {
+  onOpen: (mal_id: number) => void
+  open?: boolean
+  onClose?: () => void
+}) {
   const { t } = useI18n()
   const [q, setQ] = useState('')
   const [hits, setHits] = useState<SearchHit[] | null>(null)
   const timer = useRef<number | undefined>(undefined)
+  const box = useRef<HTMLDivElement>(null)
+  const input = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     window.clearTimeout(timer.current)
@@ -662,19 +697,48 @@ export function SearchBox({ onOpen }: { onOpen: (mal_id: number) => void }) {
     return () => window.clearTimeout(timer.current)
   }, [q])
 
+  useEffect(() => { if (open) input.current?.focus() }, [open])
+
+  const close = useCallback(() => {
+    setHits(null)
+    if (open) { setQ(''); onClose?.() }
+  }, [open, onClose])
+
+  useEffect(() => {
+    if (!hits && !open) return
+    const away = (e: PointerEvent) => {
+      if (box.current && !box.current.contains(e.target as Node)) close()
+    }
+    document.addEventListener('pointerdown', away)
+    return () => document.removeEventListener('pointerdown', away)
+  }, [hits, open, close])
+
   return (
-    <div className="searchbox">
+    <div ref={box} className={open ? 'searchbox open' : 'searchbox'} role="search">
       <input
+        ref={input}
+        type="search"
+        enterKeyHint="search"
         value={q}
+        aria-label={t('Search the catalogue…')}
         placeholder={t('Search the catalogue…')}
         onChange={(e) => setQ(e.target.value)}
-        onBlur={() => window.setTimeout(() => setHits(null), 150)}
+        onFocus={() => {
+          // closed by a tap outside: the same query shows its results again
+          if (q.trim().length >= 2 && !hits) api.search(q.trim()).then(setHits).catch(() => {})
+        }}
+        onKeyDown={(e) => { if (e.key === 'Escape') close() }}
       />
+      {open && (
+        <button className="bar-btn icon-btn search-close" aria-label={t('Close')} onClick={close}>
+          <span aria-hidden="true">✕</span>
+        </button>
+      )}
       {hits && hits.length > 0 && (
         <div className="results">
           {hits.map((h) => (
             <button key={h.mal_id} onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => { setHits(null); setQ(''); onOpen(h.mal_id) }}>
+                    onClick={() => { setHits(null); setQ(''); onClose?.(); onOpen(h.mal_id) }}>
               {h.picture_medium && <img src={h.picture_medium} alt="" />}
               <span>
                 <span className="t">{h.title_en || h.title}</span><br />

@@ -29,7 +29,6 @@ STATIC_SQL = """
            a.mal_num_scoring_users, a.al_average_score, a.al_favourites, a.nsfw,
            a.status, format_class(a.media_type) AS format_class,
            coalesce(f.franchise_id, a.mal_id) AS franchise_id,
-           a.tag_vec::text AS tag_vec,
            coalesce(tg.tags, '{}'::text[]) AS tag_names,
            coalesce(tg.ranks, '{}'::int[]) AS tag_ranks,
            a.mal_drop_rate, a.al_drop_rate, a.al_score_dist,
@@ -48,10 +47,69 @@ STATIC_SQL = """
                    FROM anime_staff WHERE role = ANY(%(roles)s) GROUP BY mal_id) sf
              ON sf.mal_id = a.mal_id
 """
+TAG_VEC_SQL = "SELECT mal_id, tag_vec FROM anime WHERE tag_vec IS NOT NULL"
+
+
+def tag_vectors(ids: list[int] | None = None) -> dict[int, np.ndarray]:
+    """Each title's tag vector, read binary through pgvector's loader - on
+    this cursor only, so every other query still reads vectors as text. As
+    text they took a quarter of the catalogue's load to parse (0.42 of
+    1.62 s, 2026-11-14). A query of their own: in binary the catalogue's
+    real columns would arrive as their exact float32 values, not as the
+    shortest decimal they print as."""
+    from typing import Any, cast
+
+    from pgvector.psycopg.vector import register_vector_info
+    from psycopg.types import TypeInfo
+
+    from ..db import conn
+    sql = TAG_VEC_SQL + (" AND mal_id = ANY(%(ids)s)" if ids is not None else "")
+    with conn() as c, c.cursor(binary=True) as cur:
+        # typed for a connection, it only registers on `.adapters`, which the
+        # cursor has: the pooled connection is left as it was
+        register_vector_info(cast(Any, cur), TypeInfo.fetch(c, "vector"))
+        cur.execute(sql, {"ids": ids})
+        return {r["mal_id"]: r["tag_vec"].to_numpy() for r in cur.fetchall()}
 
 # Keys of a load_rows() row that depend on the user and are filled per user.
 _USER_KEYS = ("tag_cosine", "aff_mal", "aff_anilist", "franchise_best", "franchise_known",
               "staff_aff")
+
+
+@dataclass
+class Content:
+    """Per-title columns of the feature paths, computed once per store with
+    the very expressions features.vectorise, hybrid.stack_matrix and the
+    scorer's risk terms apply to a row - so a matrix assembled from them is
+    the one those build row by row, to the bit. Position len(rows) stands
+    for a title the store does not know (the paths' defaults)."""
+    pos: dict[int, int]                      # mal_id -> row position
+    num: np.ndarray                          # (n, 5) vectorise's consensus block
+    stack: np.ndarray                        # (n + 1, 5) stack_matrix's mal, al, pop, drop, polar
+    genres: list[frozenset]                  # non-demographic genres, for the unfamiliar risk
+    _tokens: dict = field(default_factory=dict)   # content_staff -> Tokens
+    _tags: Tokens | None = None
+    _extra: dict = field(default_factory=dict)    # extra column -> (n,) values
+    _long: dict = field(default_factory=dict)     # year -> (n + 1,) long-series flags
+    _lut: np.ndarray | None = None                # mal_id -> position, len(rows) unknown
+    _columns: dict = field(default_factory=dict)  # column() by key
+
+
+@dataclass
+class Tokens:
+    """Per title, its tokens as ids into `names` (CSR: title i's are
+    ids[ptr[i]:ptr[i + 1]]) and, for tags, the value each takes."""
+    names: dict[str, int]
+    ptr: np.ndarray
+    ids: np.ndarray
+    vals: np.ndarray | None = None
+
+    def gather(self, pos: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+        """(row in `pos`, token id, value) of every token of those titles."""
+        start, n = self.ptr[pos], self.ptr[pos + 1] - self.ptr[pos]
+        row = np.repeat(np.arange(len(pos)), n)
+        at = np.arange(int(n.sum())) - np.repeat(np.cumsum(n) - n, n) + np.repeat(start, n)
+        return row, self.ids[at], (self.vals[at] if self.vals is not None else None)
 
 
 @dataclass
@@ -62,18 +120,112 @@ class ItemStore:
     vec_index: dict[int, int] = field(default_factory=dict)
     staff: sp.csr_matrix | None = None       # items x key staff, binary
     staff_row: dict[int, int] = field(default_factory=dict)
+    _content: Content | None = field(default=None, repr=False, compare=False)
+
+    def changed(self) -> None:
+        """Call after editing `rows` (the benchmark sets popularity as of its
+        cutoff): the columns the feature paths keep are derived from them."""
+        self._content = None
+
+    def content(self) -> Content:
+        """The feature paths' per-title columns (Content), built on first use."""
+        if self._content is None:
+            from ..features import vectorise_numeric
+            from .hybrid import stack_static
+            from .scorer import DEMOGRAPHICS
+            ids = list(self.rows)
+            rows = [self.rows[m] for m in ids]
+            self._content = Content(
+                pos={m: k for k, m in enumerate(ids)},
+                num=np.array([vectorise_numeric(r) for r in rows], dtype=np.float64
+                             ).reshape(len(rows), 5),
+                stack=np.array([stack_static(r) for r in rows] + [stack_static({})],
+                               dtype=np.float64),
+                genres=[frozenset(g for g in (r.get("mal_genres") or []) if g not in DEMOGRAPHICS)
+                        for r in rows])
+        return self._content
+
+    def tokens(self, staff: bool) -> Tokens:
+        """Every title's categorical tokens (features._cat_tokens) as ids."""
+        c = self.content()
+        if staff not in c._tokens:
+            from ..features import cat_tokens
+            names: dict[str, int] = {}
+            per = [[names.setdefault(t, len(names)) for t in cat_tokens(r, staff)]
+                   for r in self.rows.values()]
+            c._tokens[staff] = Tokens(names, np.cumsum([0] + [len(p) for p in per]),
+                                      np.array([t for p in per for t in p], dtype=np.intp))
+        return c._tokens[staff]
+
+    def tags(self) -> Tokens:
+        """Every title's tags as ids, valued rank / 100 (the last of a name
+        that occurs twice, as vectorise's assignment leaves it)."""
+        c = self.content()
+        if c._tags is None:
+            names: dict[str, int] = {}
+            per = []
+            for r in self.rows.values():
+                last = {}
+                for name, rank in zip(r.get("tag_names") or [], r.get("tag_ranks") or []):
+                    last.pop(name, None)
+                    last[name] = rank / 100.0
+                per.append([(names.setdefault(t, len(names)), v) for t, v in last.items()])
+            c._tags = Tokens(names, np.cumsum([0] + [len(p) for p in per]),
+                             np.array([t for p in per for t, _ in p], dtype=np.intp),
+                             np.array([v for p in per for _, v in p], dtype=np.float64))
+        return c._tags
+
+    def extra_column(self, key: str) -> np.ndarray:
+        """A row key as vectorise reads an extra column of it: value or 0.0."""
+        c = self.content()
+        if key not in c._extra:
+            c._extra[key] = np.array([float(r.get(key) or 0.0) for r in self.rows.values()],
+                                     dtype=np.float64)
+        return c._extra[key]
+
+    def column(self, key: str, fn) -> np.ndarray:
+        """fn(row) per title as float64, fn({}) past the end (a title the
+        store does not know), kept under `key`."""
+        c = self.content()
+        if key not in c._columns:
+            c._columns[key] = np.array([fn(r) for r in self.rows.values()] + [fn({})],
+                                       dtype=np.float64)
+        return c._columns[key]
+
+    def long_series(self, year: int) -> np.ndarray:
+        """scorer.is_long_series per title in `year`, False past the end."""
+        c = self.content()
+        if year not in c._long:
+            from .scorer import is_long_series
+            c._long[year] = np.array([is_long_series(r, year) for r in self.rows.values()]
+                                     + [is_long_series({}, year)], dtype=bool)
+        return c._long[year]
+
+    def positions(self, ids: list[int]) -> np.ndarray:
+        """Each id's row position; len(rows) for an id the store does not know."""
+        c, n = self.content(), len(self.rows)
+        if c._lut is None:
+            keys = np.fromiter(c.pos.keys(), dtype=np.int64, count=len(c.pos))
+            c._lut = np.full(int(keys.max()) + 1 if n else 0, n, dtype=np.intp)
+            c._lut[keys] = np.arange(n)
+        a = np.asarray(ids, dtype=np.int64).reshape(-1)
+        out = np.full(len(a), n, dtype=np.intp)
+        ok = (a >= 0) & (a < len(c._lut))
+        out[ok] = c._lut[a[ok]]
+        return out
 
     @classmethod
     def load(cls, ids: list[int] | None = None) -> ItemStore:
         sql = STATIC_SQL + (" WHERE a.mal_id = ANY(%(ids)s)" if ids is not None else "")
         rows = {}
         vec_ids, vecs = [], []
+        tag_vec = tag_vectors(ids)
         for r in query(sql, {"minrank": MIN_TAG_RANK, "ids": ids,
                              "roles": list(KEY_STAFF_ROLES)}):
-            tv = r.pop("tag_vec")
-            if tv:
+            tv = tag_vec.get(r["mal_id"])
+            if tv is not None:              # in the catalogue's order, as before
                 vec_ids.append(r["mal_id"])
-                vecs.append(np.fromstring(tv.strip("[]"), sep=",", dtype=np.float32))
+                vecs.append(tv)
             r.update(audience_stats(r.pop("mal_drop_rate"), r.pop("al_drop_rate"),
                                     r.pop("al_score_dist")))
             rows[r["mal_id"]] = r

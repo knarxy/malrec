@@ -23,15 +23,20 @@ from __future__ import annotations
 
 import datetime as dt
 import io
+import itertools
 import logging
 import math
 import pickle
+import threading
+from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TypeVar, cast
 
 import numpy as np
 from sklearn.linear_model import Ridge
 
-from ..features import Vocabulary, build_vocabulary, vectorise
+from ..features import Vocabulary, build_vocabulary, vectorise, vectorise_store
 from .cf import FoldIn, PopulationModel
 from .items import ItemStore
 from .series import weights as series_weights
@@ -50,23 +55,69 @@ def stacker_extras(stacker) -> tuple[str, ...]:
     return tuple(getattr(stacker, "extras_", ()))
 
 
+def stack_static(r: dict) -> tuple[float, float, float, float, float]:
+    """A title's own stacker inputs (mal_c, al_c, pop, drop, polar), its
+    defaults for a title without a row."""
+    def val(key, default):
+        return r.get(key) or default
+    return (val("mal_mean", 7.5) - 7.5, (val("al_average_score", 75) - 75) / 10,
+            math.log10(max(val("mal_popularity", 5000), 1)) - 3,
+            float(val("drop_c", 0.0)), float(val("polar_c", 0.0)))
+
+
 def stack_matrix(sig: dict[str, np.ndarray], items: list[int], store: ItemStore,
                  extras: tuple[str, ...] = ()) -> np.ndarray:
-    def val(m, key, default):
-        return (store.rows.get(m) or {}).get(key) or default
-    mal = np.array([val(m, "mal_mean", 7.5) - 7.5 for m in items])
-    al = np.array([(val(m, "al_average_score", 75) - 75) / 10 for m in items])
-    pop = np.array([math.log10(max(val(m, "mal_popularity", 5000), 1)) - 3 for m in items])
+    S = store.content().stack[store.positions(items)]
     cols = [sig["bias"], sig["knn"], sig["mf"], sig["support"], sig["known"],
-            mal, al, pop, sig["knn"] * sig["support"]]
+            S[:, 0], S[:, 1], S[:, 2], sig["knn"] * sig["support"]]
     for e in extras:
         if e == "drop":
-            cols.append(np.array([val(m, "drop_c", 0.0) for m in items], dtype=float))
+            cols.append(S[:, 3])
         elif e == "polar":
-            cols.append(np.array([val(m, "polar_c", 0.0) for m in items], dtype=float))
+            cols.append(S[:, 4])
         else:                                   # staff, tag_cos: user-dependent
             cols.append(sig[e])
     return np.column_stack(cols)
+
+
+# The batches a user model computes, kept for when the same one is asked for
+# again: within one list build or training query the pool's features and
+# predictions are needed by the order key, the risk terms (twice: the order
+# and the learned order's features) and the acclaim lift - the same batch,
+# the same numbers, so they are computed once. Keyed by the model (a serial
+# of its own) and the exact ids; bounded in bytes, oldest out first.
+MEMO_BYTES = 64 << 20
+_memo_lock = threading.Lock()
+_memo_store: OrderedDict = OrderedDict()
+_memo_size = [0]
+_serials = itertools.count()
+T = TypeVar("T")
+
+
+def _memo(model, kind: tuple, items: list[int], build: Callable[[], T], keep=None) -> T:
+    s = model.__dict__.get("_memo_id")
+    if s is None:
+        s = model.__dict__["_memo_id"] = next(_serials)
+    key = (s, kind, tuple(items))
+    with _memo_lock:
+        hit = _memo_store.get(key)
+        if hit is not None:
+            _memo_store.move_to_end(key)
+            return hit[0]
+    val = build()
+    arrays = cast("tuple[np.ndarray, ...]", val if isinstance(val, tuple) else (val,))
+    for a in arrays:
+        a.flags.writeable = False
+    nbytes = sum(a.nbytes for a in arrays)
+    with _memo_lock:
+        if key not in _memo_store:
+            # `keep` holds what the key names by id (a vocabulary), so the id
+            # cannot be reused while the entry lives
+            _memo_store[key] = (val, keep, nbytes)
+            _memo_size[0] += nbytes
+            while _memo_size[0] > MEMO_BYTES and len(_memo_store) > 1:
+                _memo_size[0] -= _memo_store.popitem(last=False)[1][2]
+    return val
 
 
 def extra_signals(sig: dict[str, np.ndarray], fold: FoldIn, store: ItemStore,
@@ -143,10 +194,12 @@ class UserModel:
     inner: UserModel | None = None   # the personal-side model inside a blend
 
     def stack_inputs(self, items: list[int]) -> np.ndarray:
-        ex = stacker_extras(self.stacker)
-        sig = extra_signals(self.fold.signals(items), self.fold, self.store, self.taste,
-                            items, ex)
-        return stack_matrix(sig, items, self.store, ex)
+        def build():
+            ex = stacker_extras(self.stacker)
+            sig = extra_signals(self.fold.signals(items), self.fold, self.store, self.taste,
+                                items, ex)
+            return stack_matrix(sig, items, self.store, ex)
+        return _memo(self, ("stack",), items, build)
 
     def stack(self, items: list[int]) -> np.ndarray:
         return self.fold.mu + self.stacker.predict(self.stack_inputs(items))
@@ -198,32 +251,88 @@ class UserModel:
             rel = 0.5 * (rel + ease)
         return rel
 
+    # The prediction paths below read the store's columns instead of building
+    # rows(): the same features to the bit (vectorise_store), without a dict
+    # per title. rows() and _features(rows) stay for training, whose rows
+    # carry columns of their own (age_y), and for explanations.
+
+    def _known(self, items: list[int]) -> list[int]:
+        """The ids of `items` that rows() would build a row for."""
+        rows = self.store.rows
+        return [m for m in items if m in rows]
+
+    def _tag_cosines(self, ids: list[int]) -> np.ndarray:
+        """Each id's tag_cosine as user_rows fills it, kept per model."""
+        cos = self.__dict__.setdefault("_cos", {})
+        store, taste = self.store, self.taste
+        for m in ids:
+            if m not in cos:
+                cos[m] = (float(store.vecs[store.vec_index[m]] @ taste)
+                          if taste is not None and m in store.vec_index else 0.0)
+        return np.array([cos[m] for m in ids], dtype=np.float64)
+
+    def _features_ids(self, ids: list[int], items: list[int]) -> np.ndarray:
+        """_features(self.rows(items)); `ids` are the known ones of `items`."""
+        vocab = self.vocab
+        if vocab is None:
+            raise RuntimeError("this user model has no personal part fitted")
+
+        def build():
+            staff = None
+            if "staff_aff" in vocab.extra:
+                aff = staff_affinity(self.fold, self.store, items)
+                rows = self.store.rows
+                staff = np.array([float(aff[k]) for k, m in enumerate(items) if m in rows],
+                                 dtype=np.float64)
+            X = vectorise_store(self.store, ids, vocab, self._tag_cosines(ids), staff)
+            if not self.with_stack_features:
+                return X
+            return np.hstack([X, self.stack_inputs(ids)])
+        return _memo(self, ("features", id(vocab), self.with_stack_features), items, build,
+                     keep=vocab)
+
+    def _predict_known_ids(self, ids: list[int], items: list[int]) -> np.ndarray:
+        """_predict_known(rows) for the rows rows(items) builds (`ids`)."""
+        if self.mode == "stack":
+            return self.stack(ids)
+        if self.mode in ("blend", "sized"):
+            st = self.stack(ids)
+            if self.inner is None or self.lam <= 0:
+                return st
+            return self.lam * self.inner._predict_known_ids(ids, items) + (1 - self.lam) * st
+        if self.ridge is None:           # too few ratings to fit anything
+            return self.stack(ids)
+        pred = self.ridge.predict(self._features_ids(ids, items))
+        return pred + self.stack(ids) if self.on_residual else pred
+
     def predict(self, items: list[int]) -> np.ndarray:
         """Raw score for each item (NaN for items the store does not know)."""
         out = np.full(len(items), np.nan)
         src = self.inner if self.inner is not None else self
-        rows = src.rows(items)
-        if rows:
+        ids = src._known(items)
+        if ids:
             pos = {m: k for k, m in enumerate(items)}
-            for r, v in zip(rows, self._predict_known(rows)):
-                out[pos[r["mal_id"]]] = v
+            for m, v in zip(ids, self._predict_known_ids(ids, items)):
+                out[pos[m]] = v
         return out
 
     def predict_parts(self, items: list[int]) -> tuple[np.ndarray, np.ndarray]:
         """(population stack, personal model) raw predictions per item; the
         personal one is NaN where no personal model is fitted or used."""
-        st = np.full(len(items), np.nan)
-        pe = np.full(len(items), np.nan)
-        src = self.inner if self.inner is not None else self
-        rows = src.rows(items)
-        if not rows:
+        def build():
+            st = np.full(len(items), np.nan)
+            pe = np.full(len(items), np.nan)
+            src = self.inner if self.inner is not None else self
+            ids = src._known(items)
+            if not ids:
+                return st, pe
+            at = {m: k for k, m in enumerate(items)}
+            pos = [at[m] for m in ids]
+            st[pos] = self.stack(ids)
+            if self.inner is not None and self.lam > 1e-3:
+                pe[pos] = self.inner._predict_known_ids(ids, items)
             return st, pe
-        at = {m: k for k, m in enumerate(items)}
-        pos = [at[r["mal_id"]] for r in rows]
-        st[pos] = self.stack([r["mal_id"] for r in rows])
-        if self.inner is not None and self.lam > 1e-3:
-            pe[pos] = self.inner._predict_known(rows)
-        return st, pe
+        return _memo(self, ("parts", self.lam), items, build)
 
 
 def _fit_ridge_part(model: UserModel, rows, ex, alpha):
