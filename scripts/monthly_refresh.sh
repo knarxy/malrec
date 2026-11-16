@@ -71,17 +71,19 @@ if [ -n "$DRY_RUN" ]; then
          "SELECT count(*) FROM app_user WHERE status = 'approved'") accounts would be)"
 elif echo "$fit" | grep -q '"activated"'; then
     # the API picks up the newly active model on its next request; approved
-    # accounts only, as the nightly sync
-    for u in $(docker exec malrec-db psql -U malrec -d malrec -Atc \
-               "SELECT mal_username FROM app_user WHERE status = 'approved' ORDER BY id"); do
-        # per user, so one broken account (e.g. no scores yet) cannot stop the rest
-        if docker exec malrec-api malrec train --user "$u" >/dev/null \
-           && docker exec malrec-api malrec build-all --user "$u" --limit 60 >/dev/null; then
-            echo "rebuilt $u"
-        else
-            echo "rebuild of $u FAILED (continuing)"
-        fi
-    done
+    # accounts only, as the nightly sync. REBUILD_JOBS accounts at a time
+    # (3: about 3 GB of the API container's 4), each in a process of its own -
+    # independent, so the same models as one after the other
+    docker exec malrec-db psql -U malrec -d malrec -Atc \
+        "SELECT mal_username FROM app_user WHERE status = 'approved' ORDER BY id" \
+        | xargs -r -n 1 -P "${REBUILD_JOBS:-3}" sh -c '
+            # per user, so one broken account (e.g. no scores yet) cannot stop the rest
+            if docker exec malrec-api malrec train --user "$0" >/dev/null \
+               && docker exec malrec-api malrec build-all --user "$0" --limit 60 >/dev/null; then
+                echo "rebuilt $0"
+            else
+                echo "rebuild of $0 FAILED (continuing)"
+            fi'
 else
     echo "new model not activated; users unchanged"
 fi

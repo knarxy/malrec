@@ -101,37 +101,57 @@ def choose_alpha(X, y, w, alphas=RIDGE_ALPHAS, folds: int = 10) -> float:
     in eval.py answers.
 
     Ridge with an intercept and sample weights solves
-    (Xc' W Xc + a I) b = Xc' W yc on weighted-centred data, so one
-    eigendecomposition per fold gives the solution for every alpha. Same
-    folds, same errors as a sklearn fit per alpha and fold (to ~1e-15; the
-    chosen alpha matched in 30/30 calls on every app account), 3x faster on
-    a large list - experiments/exp_fastalpha.py."""
+    (A'A + a I) b = A'r with A = W^1/2 Xc, r = W^1/2 yc on weighted-centred
+    data: per fold one Gram matrix, then a Cholesky factorisation per alpha.
+    With at least as many ratings as columns the fold's Gram matrix is the
+    whole list's less the held-out rows' and a rank-one centring term, all
+    on data shifted to the list's weighted mean so nothing large cancels;
+    with fewer, b = A'(A A' + a I)^-1 r from the fold's own A A'. Same folds,
+    same errors as a sklearn fit per alpha and fold to rounding. The one
+    eigendecomposition per fold this replaced was 7.5 s of a 2,755-entry
+    list's 21 s rebuild; the same alpha in all 126 calls of every app
+    account's rebuild (2026-11-16)."""
+    from scipy.linalg import cho_factor, cho_solve
     from sklearn.model_selection import KFold
     X = X.toarray() if hasattr(X, "toarray") else np.asarray(X, dtype=float)
     y, w = np.asarray(y, dtype=float), np.asarray(w, dtype=float)
+    p = X.shape[1]
+    W_all = w.sum()
+    x0, y0 = (w @ X) / W_all, (w @ y) / W_all
+    Xs, ys = X - x0, y - y0
+    Xw = Xs * w[:, None]
+    whole: tuple | None = None             # the list's Gram matrix, A'r, sums
     err = np.zeros(len(alphas))
     n_folds = 0
     for tr, te in KFold(min(folds, len(y)), shuffle=True, random_state=0).split(X):
-        Xt, yt, wt = X[tr], y[tr], w[tr]
-        sw = wt / wt.sum()
-        xm, ym = sw @ Xt, sw @ yt
-        s = np.sqrt(wt)
-        A = (Xt - xm) * s[:, None]
-        if A.shape[0] < A.shape[1]:
-            # fewer ratings than columns: the same solutions from the n x n
-            # Gram matrix, b = A'U (S + a)^-1 U'(y - m) with A A' = U S U' -
-            # the alpha chosen as from the p x p one on every list measured
-            # (experiments/exp_speed.py, 2026-11-15)
-            evals, U = np.linalg.eigh(A @ A.T)
-            proj = U.T @ ((yt - ym) * s)
-            Xte = (X[te] - xm) @ (A.T @ U)
+        dual = len(tr) < p
+        A = None
+        if dual:
+            wt = w[tr]
+            m = (wt @ Xs[tr]) / wt.sum()
+            my = (wt @ ys[tr]) / wt.sum()
+            s = np.sqrt(wt)
+            A = (Xs[tr] - m) * s[:, None]
+            G, rhs = A @ A.T, (ys[tr] - my) * s
         else:
-            evals, V = np.linalg.eigh(A.T @ A)
-            proj = V.T @ (A.T @ ((yt - ym) * s))
-            Xte = (X[te] - xm) @ V
+            if whole is None:
+                whole = (Xs.T @ Xw, Xw.T @ ys, Xw.sum(axis=0), w @ ys)
+            G_all, c_all, sx_all, sy_all = whole
+            we, Xe, Xwe = w[te], Xs[te], Xw[te]
+            W = W_all - we.sum()
+            m = (sx_all - Xwe.sum(axis=0)) / W
+            my = (sy_all - we @ ys[te]) / W
+            G = G_all - Xe.T @ Xwe - W * np.outer(m, m)
+            rhs = c_all - Xwe.T @ ys[te] - W * m * my
+        diag = np.diag_indices_from(G)
+        Xte = Xs[te] - m
         for k, a in enumerate(alphas):
-            r = Xte @ (proj / (evals + a)) + ym - y[te]
-            err[k] += float(np.average(r ** 2, weights=w[te]))
+            M = G.copy()
+            M[diag] += a
+            sol = cho_solve(cho_factor(M, overwrite_a=True, check_finite=False), rhs,
+                            check_finite=False)
+            res = Xte @ (A.T @ sol if A is not None else sol) + my - ys[te]
+            err[k] += float(np.average(res ** 2, weights=w[te]))
         n_folds += 1
     # first of equals wins, as the loop over alphas used to decide
     return alphas[int(np.argmin(err / max(n_folds, 1)))]

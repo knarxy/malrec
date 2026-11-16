@@ -19,8 +19,7 @@ echo "== tests against a copy of $latest"
 docker exec malrec-db dropdb -U malrec --if-exists "$SCRATCH"
 docker exec malrec-db createdb -U malrec "$SCRATCH"
 trap 'docker exec malrec-db dropdb -U malrec --if-exists "$SCRATCH"' EXIT
-docker exec -i malrec-db pg_restore -U malrec -d "$SCRATCH" --no-owner < "$latest" \
-    > /dev/null 2>&1 || true
+scripts/restore.sh "$latest" "$SCRATCH" --no-owner > /dev/null 2>&1 || true
 docker compose --profile lab run --rm -T lab sh -c '
     export DATABASE_URL="${DATABASE_URL%/*}/'"$SCRATCH"'" MALREC_REQUIRE_DB=1
     pip install -q --no-warn-script-location --require-hashes -r requirements-dev.lock &&

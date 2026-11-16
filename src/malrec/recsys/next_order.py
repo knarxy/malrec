@@ -25,7 +25,9 @@ FEATURES = ("model", "final", "prequel_score", "prequel_rated", "prequel_lift", 
 LGBM: dict[str, Any] = {
     "objective": "lambdarank", "n_estimators": 400, "learning_rate": 0.05, "num_leaves": 15,
     "min_child_samples": 20, "subsample": 0.8, "subsample_freq": 1, "colsample_bytree": 0.8,
-    "random_state": 3, "verbose": -1}
+    "random_state": 3, "verbose": -1,
+    # the same model from the same data on any run (recsys/ltr.py LGBM)
+    "deterministic": True, "force_col_wise": True}
 LIKED, BEGAN = 2, 1
 
 
@@ -67,7 +69,8 @@ class NextOrder:
             import lightgbm as lgb
             self._booster = lgb.Booster(model_str=self.model_str)
         cols = [FEATURES.index(n) for n in self.meta.get("features", FEATURES)]
-        return np.asarray(self._booster.predict(X[:, cols]), dtype=float)
+        # one thread: the same scores, and no OpenMP team (recsys/ltr.py OrderRanker)
+        return np.asarray(self._booster.predict(X[:, cols], num_threads=1), dtype=float)
 
 
 def fit(Xs: list[np.ndarray], ys: list[np.ndarray], users: list[int], seed: int = 3,
@@ -129,32 +132,47 @@ def queries(users: dict[int, list[dict]], end, offer_of, scorer_of, candidates_o
     entry)} (pool.continuations); scorer_of(entries, moment) -> the user's
     model or None; candidates_of(scorer, offer, genres) -> the candidate
     dicts features() reads; genres_of(entries) -> their genres."""
+    from . import parallel
+    # each user on its own (no random draw), on config.train_workers processes
+    # (recsys/parallel.py), taken in the users' order: the same queries
     Xs, ys, us = [], [], []
-    for u, es in users.items():
-        for w0, w1 in windows(end):
-            hist = [e for e in es if e["at"] < w0]
-            scored = [e["score"] for e in hist if e["score"] > 0]
-            if len(scored) < 5:
-                continue
-            offer = offer_of(hist, {e["mal_id"] for e in hist}, w0.date())
-            began = {e["mal_id"] for e in es if w0 <= e["at"] < w1
-                     and e["status"] != "plan_to_watch"} & set(offer)
-            if not began:
-                continue
-            mean = float(np.mean([e["score"] for e in es if e["score"] > 0 and e["at"] < w1]))
-            liked = {e["mal_id"] for e in es if w0 <= e["at"] < w1
-                     and e["score"] >= max(mean, 7.0)}
-            scorer = scorer_of(hist, w0)
-            if scorer is None:
-                continue
-            cands = candidates_of(scorer, offer, genres_of(hist))
-            if len(cands) < 2:
-                continue
-            Xs.append(features(cands, float(np.mean(scored)), len(hist), w0.toordinal()))
-            ys.append(np.array([LIKED if c["mal_id"] in liked and c["mal_id"] in began
-                                else BEGAN if c["mal_id"] in began else 0 for c in cands]))
+    for part in parallel.run(_user_queries, list(users.items()),
+                             (end, offer_of, scorer_of, candidates_of, genres_of)):
+        for X, y, u in part:
+            Xs.append(X)
+            ys.append(y)
             us.append(u)
     return Xs, ys, us
+
+
+def _user_queries(state, item) -> list[tuple[np.ndarray, np.ndarray, int]]:
+    """queries() for one user: (features, labels, user) per moment."""
+    end, offer_of, scorer_of, candidates_of, genres_of = state
+    u, es = item
+    out = []
+    for w0, w1 in windows(end):
+        hist = [e for e in es if e["at"] < w0]
+        scored = [e["score"] for e in hist if e["score"] > 0]
+        if len(scored) < 5:
+            continue
+        offer = offer_of(hist, {e["mal_id"] for e in hist}, w0.date())
+        began = {e["mal_id"] for e in es if w0 <= e["at"] < w1
+                 and e["status"] != "plan_to_watch"} & set(offer)
+        if not began:
+            continue
+        mean = float(np.mean([e["score"] for e in es if e["score"] > 0 and e["at"] < w1]))
+        liked = {e["mal_id"] for e in es if w0 <= e["at"] < w1
+                 and e["score"] >= max(mean, 7.0)}
+        scorer = scorer_of(hist, w0)
+        if scorer is None:
+            continue
+        cands = candidates_of(scorer, offer, genres_of(hist))
+        if len(cands) < 2:
+            continue
+        out.append((features(cands, float(np.mean(scored)), len(hist), w0.toordinal()),
+                    np.array([LIKED if c["mal_id"] in liked and c["mal_id"] in began
+                              else BEGAN if c["mal_id"] in began else 0 for c in cands]), u))
+    return out
 
 
 def candidate(m: int, offer: dict, predicted: float, row: dict, deltas: dict | None) -> dict:
@@ -177,19 +195,36 @@ def train_for_active(max_users: int = 2400) -> dict:
     """Train Up Next's learned order for the active population model on its
     stacker users (ltr.stacker_lists) and store it (order_ranker, surface
     next_up); the order next_up_order "learned" serves."""
+    from ..db import one
+    from . import ltr
+    row = one("SELECT id FROM global_model WHERE active")
+    if row is None:
+        raise RuntimeError("no active population model")
+    Xs, ys, us = active_queries(ltr.stacker_lists(max_users))
+    if len(ys) < 50:
+        raise RuntimeError(f"Up Next's learned order: {len(ys)} queries, too few to train")
+    ranker = fit(Xs, ys, us, drop=SERVED_DROP)
+    ranker.meta |= {"settings": ltr.fingerprint(), "surface": "next_up"}
+    return _store(row["id"], ranker)
+
+
+def active_queries(lists: dict[int, list[dict]], end=None
+                   ) -> tuple[list[np.ndarray], list[np.ndarray], list[int]]:
+    """queries() for `lists` (ltr.stacker_lists) with the active population
+    model, as train_for_active learns from them; the moments before `end`
+    (now)."""
     import datetime as dt
 
     from ..config import settings
-    from ..db import one, query
+    from ..db import query
     from ..surfaces import sequel_deltas
     from . import ltr
     from .hybrid import fit_user
     from .pool import continuations, prequel_chains
     from .scorer import HybridScorer
     from .service import active_global, blend_mode, blend_opts, item_store
-    row = one("SELECT id FROM global_model WHERE active")
     gm = active_global()
-    if row is None or gm is None:
+    if gm is None:
         raise RuntimeError("no active population model")
     cfg = settings()
     store = item_store()
@@ -225,15 +260,9 @@ def train_for_active(max_users: int = 2400) -> dict:
         return [candidate(m, offer, float(p), rows.get(m) or {}, deltas)
                 for m, p in zip(ids, pred)]
 
-    Xs, ys, us = queries(ltr.stacker_lists(max_users), dt.datetime.now(dt.UTC),
-                         lambda hist, listed, day: continuations(hist, listed, day, rows, pairs,
-                                                                 chain),
-                         scorer_of, candidates_of, lambda hist: set())
-    if len(ys) < 50:
-        raise RuntimeError(f"Up Next's learned order: {len(ys)} queries, too few to train")
-    ranker = fit(Xs, ys, us, drop=SERVED_DROP)
-    ranker.meta |= {"settings": ltr.fingerprint(), "surface": "next_up"}
-    return _store(row["id"], ranker)
+    return queries(lists, end or dt.datetime.now(dt.UTC),
+                   lambda hist, listed, day: continuations(hist, listed, day, rows, pairs, chain),
+                   scorer_of, candidates_of, lambda hist: set())
 
 
 def _store(gid: int, ranker: NextOrder) -> dict:

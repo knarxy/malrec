@@ -81,7 +81,12 @@ LGBM: dict[str, Any] = {
     "objective": "lambdarank", "n_estimators": 600, "learning_rate": 0.03, "num_leaves": 15,
     "min_child_samples": 100, "subsample": 0.8, "subsample_freq": 1, "colsample_bytree": 0.8,
     "reg_lambda": 5.0, "label_gain": [0, 1, 3], "lambdarank_truncation_level": 60,
-    "verbose": -1}
+    "verbose": -1,
+    # the same model from the same data on any run: LightGBM otherwise picks
+    # column- or row-wise histograms by timing them, and sums across threads
+    # in no fixed order - three runs on identical data gave three models
+    # (2026-11-15, experiments/exp_speed.py)
+    "deterministic": True, "force_col_wise": True}
 LONG_FIT_TREES, LONG_FIT_PATIENCE = 2000, 100       # config.ranker_long_fit
 # Popularity-corrected labels (order_ranker_ips > 0): a liked title counts
 # (propensity / median) ** -ips, clipped to IPS_CLIP, so the ranker learns
@@ -271,7 +276,10 @@ class OrderRanker:
         if self._booster is None:
             import lightgbm as lgb
             self._booster = lgb.Booster(model_str=self.model_str)
-        return np.asarray(self._booster.predict(X), dtype=float)
+        # one thread: the same scores (each row is its own), a few hundred rows
+        # at a time anyway, and no OpenMP team - which a forked process (the
+        # benchmark's evaluation, recsys/parallel.py) could hang in
+        return np.asarray(self._booster.predict(X, num_threads=1), dtype=float)
 
     def dumps(self) -> bytes:
         buf = io.BytesIO()

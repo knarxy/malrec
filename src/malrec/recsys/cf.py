@@ -195,26 +195,19 @@ class PopulationModel:
 
     def _similarity(self, E: sp.csr_matrix, B: sp.csr_matrix) -> sp.csr_matrix:
         """Shrunk cosine over co-raters, top-K per item, computed in blocks so
-        the full items x items matrix is never materialised."""
+        the full items x items matrix is never materialised; the blocks on
+        config.train_workers processes (recsys/parallel.py), joined in order."""
+        from . import parallel
         p = self.p
         Ec, Bc = E.tocsc(), B.tocsc()
         norms = np.sqrt(np.asarray(Ec.multiply(Ec).sum(axis=0)).ravel()) + 1e-9
         n = Ec.indptr.size - 1            # columns of the CSC copy = items
         rows, cols, vals = [], [], []
-        for start in range(0, n, 512):
-            stop = min(start + 512, n)
-            dot = (Ec[:, start:stop].T @ Ec).toarray()
-            co = (Bc[:, start:stop].T @ Bc).toarray()
-            s = dot / np.outer(norms[start:stop], norms) * (co / (co + p.sim_shrink))
-            s[np.arange(stop - start), np.arange(start, stop)] = 0.0   # no self-similarity
-            k = min(p.knn_k, n - 1)
-            top = np.argpartition(-s, k, axis=1)[:, :k]
-            for r_off, idx in enumerate(top):
-                v = s[r_off, idx]
-                good = v > 0
-                rows.extend([start + r_off] * int(good.sum()))
-                cols.extend(idx[good].tolist())
-                vals.extend(v[good].tolist())
+        for r, c, v in parallel.run(_similarity_block, list(range(0, n, 512)),
+                                    (Ec, Bc, norms, n, p.sim_shrink, p.knn_k)):
+            rows.extend(r)
+            cols.extend(c)
+            vals.extend(v)
         return sp.csr_matrix((vals, (rows, cols)), shape=(n, n))
 
     def _als(self, E: sp.csr_matrix, n_u: int, n_i: int) -> np.ndarray:
@@ -228,19 +221,12 @@ class PopulationModel:
                       for m in self.items]) if n_i else np.zeros((0, p.mf_rank))
         Ecsr, Ecsc = E.tocsr(), E.tocsc()
         eye = p.mf_reg * np.eye(p.mf_rank)
+        from . import parallel
+        # each half-sweep's rows are independent: in spans, on
+        # config.train_workers processes (recsys/parallel.py), the same solves
         for _ in range(p.mf_iters):
-            for uu in range(n_u):
-                a, b = Ecsr.indptr[uu], Ecsr.indptr[uu + 1]
-                if a == b:
-                    continue
-                Vj = V[Ecsr.indices[a:b]]
-                U[uu] = np.linalg.solve(Vj.T @ Vj + eye, Vj.T @ Ecsr.data[a:b])
-            for ii in range(n_i):
-                a, b = Ecsc.indptr[ii], Ecsc.indptr[ii + 1]
-                if a == b:
-                    continue
-                Uj = U[Ecsc.indices[a:b]]
-                V[ii] = np.linalg.solve(Uj.T @ Uj + eye, Uj.T @ Ecsc.data[a:b])
+            U = _als_sweep(Ecsr, V, U, eye, parallel)
+            V = _als_sweep(Ecsc, U, V, eye, parallel)
         return V
 
     # -------------------------------------------------------------- fold-in --
@@ -344,6 +330,52 @@ class FoldIn:
         return out
 
 
+ALS_SPAN = 1024        # rows a worker solves at a time
+
+
+def _als_sweep(M, F: np.ndarray, cur: np.ndarray, eye: np.ndarray, parallel) -> np.ndarray:
+    """One half-sweep of PopulationModel._als: every row of `M` (CSR rows, or
+    CSC columns) solved against the other side's factors `F`; a row without
+    entries keeps its value in `cur`."""
+    n = M.indptr.size - 1
+    spans = [(a, min(a + ALS_SPAN, n)) for a in range(0, n, ALS_SPAN)]
+    parts = parallel.run(_als_rows, spans, (M, F, cur, eye))
+    return np.vstack(parts) if parts else cur.copy()
+
+
+def _als_rows(state, span: tuple[int, int]) -> np.ndarray:
+    M, F, cur, eye = state
+    a0, a1 = span
+    out = cur[a0:a1].copy()
+    for k, row in enumerate(range(a0, a1)):
+        a, b = M.indptr[row], M.indptr[row + 1]
+        if a == b:
+            continue
+        Fj = F[M.indices[a:b]]
+        out[k] = np.linalg.solve(Fj.T @ Fj + eye, Fj.T @ M.data[a:b])
+    return out
+
+
+def _similarity_block(state, start: int) -> tuple[list, list, list]:
+    """PopulationModel._similarity for the items start .. start + 512."""
+    Ec, Bc, norms, n, shrink, knn_k = state
+    stop = min(start + 512, n)
+    dot = (Ec[:, start:stop].T @ Ec).toarray()
+    co = (Bc[:, start:stop].T @ Bc).toarray()
+    s = dot / np.outer(norms[start:stop], norms) * (co / (co + shrink))
+    s[np.arange(stop - start), np.arange(start, stop)] = 0.0   # no self-similarity
+    k = min(knn_k, n - 1)
+    top = np.argpartition(-s, k, axis=1)[:, :k]
+    rows, cols, vals = [], [], []
+    for r_off, idx in enumerate(top):
+        v = s[r_off, idx]
+        good = v > 0
+        rows.extend([start + r_off] * int(good.sum()))
+        cols.extend(idx[good].tolist())
+        vals.extend(v[good].tolist())
+    return rows, cols, vals
+
+
 def knn_contributors(fold: FoldIn, mal_id: int, top: int = 3) -> list[tuple[int, float]]:
     """Which of the user's rated anime pushed this one up, via co-ratings.
 
@@ -356,10 +388,28 @@ def knn_contributors(fold: FoldIn, mal_id: int, top: int = 3) -> list[tuple[int,
     i = m.index.get(mal_id)
     if i is None or not len(fold.J):
         return []
-    row = m.fitted_sim()[i]
-    sims = dict(zip(row.indices.tolist(), row.data.tolist()))
-    terms = [(int(m.items[j]), sims[j] * w * d)
-             for j, w, d in zip(fold.J.tolist(), fold.w.tolist(), fold.d.tolist()) if j in sims]
+    sim = m.fitted_sim()
+    a, b = sim.indptr[i], sim.indptr[i + 1]
+    sims = dict(zip(sim.indices[a:b].tolist(), sim.data[a:b].tolist()))
+    # the item's neighbours looked up among the rated, not every rated title
+    # tested against its neighbours (2,500 per call on a long list, 1,400
+    # calls a rebuild); ordered as the stable sort of the rated in list order
+    # ordered them
+    by_j = _rated_by_index(fold)
+    terms = [(int(m.items[j]), sims[j] * w * d, pos)
+             for j in sims for pos, w, d in by_j.get(j, ())]
     terms = [t for t in terms if t[1] > 0]
-    terms.sort(key=lambda t: -t[1])
-    return terms[:top]
+    terms.sort(key=lambda t: (-t[1], t[2]))
+    return [(mid, v) for mid, v, _ in terms[:top]]
+
+
+def _rated_by_index(fold: FoldIn) -> dict[int, list[tuple[int, float, float]]]:
+    """The fold's rated items by model index: (position in J, weight,
+    deviation), built once per fold."""
+    hit = fold.__dict__.get("_by_j")
+    if hit is None:
+        hit = {}
+        for pos, (j, w, d) in enumerate(zip(fold.J.tolist(), fold.w.tolist(), fold.d.tolist())):
+            hit.setdefault(j, []).append((pos, w, d))
+        fold.__dict__["_by_j"] = hit
+    return hit

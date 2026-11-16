@@ -416,7 +416,8 @@ def evidence(title: dict, tags: list[str], groups: dict, genre_names: Iterable[s
 
 EVIDENCE_SHOWN = 4             # lines in the "Why this?" panel
 GROUPS_TTL = 600               # s a user's attribute groups are reused for
-_groups_cache: dict[int, tuple[float, dict]] = {}
+# user -> (computed at, the list entries they were computed from, groups)
+_groups_cache: dict[int, tuple[float, tuple, dict]] = {}
 
 
 def evidence_label(kind: str, name: str) -> str:
@@ -434,19 +435,27 @@ def evidence_label(kind: str, name: str) -> str:
 
 
 def _user_groups(user_id: int, fresh: bool = False) -> dict:
-    """The user's attribute groups, reused for GROUPS_TTL seconds (a list
-    build recomputes them: it follows a sync)."""
+    """The user's attribute groups, reused for GROUPS_TTL seconds. `fresh`
+    (a list build: it follows a sync) reads the list again and reuses them
+    only if it is still the one they came from - a build's eight tabs
+    computed them eight times over (2.2 s of a 1,652-entry list's 12.4 s,
+    2026-11-16)."""
     import time
 
     from .db import query
     from .recsys.series import series_of
     hit = _groups_cache.get(user_id)
-    if fresh or hit is None or time.time() - hit[0] > GROUPS_TTL:
-        entries = query(ENTRY_SQL, (user_id,))
-        titles, tags = catalogue(e["mal_id"] for e in entries)
-        hit = (time.time(), attribute_groups(entries, titles, tags, series_of(), genre_names()))
-        _groups_cache[user_id] = hit
-    return hit[1]
+    live = hit is not None and time.time() - hit[0] <= GROUPS_TTL
+    if hit is not None and live and not fresh:
+        return hit[2]
+    entries = query(ENTRY_SQL, (user_id,))
+    key = tuple(tuple(e.values()) for e in entries)
+    if hit is not None and live and hit[1] == key:
+        return hit[2]
+    titles, tags = catalogue(e["mal_id"] for e in entries)
+    hit = (time.time(), key, attribute_groups(entries, titles, tags, series_of(), genre_names()))
+    _groups_cache[user_id] = hit
+    return hit[2]
 
 
 def evidence_many(user_id: int, ids: Iterable[int], fresh: bool = False) -> dict[int, list[dict]]:

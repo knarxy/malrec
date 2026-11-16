@@ -12,8 +12,8 @@
 #
 # Restore (stop what writes to the database first):
 #   docker compose stop api worker
-#   docker exec -i malrec-db pg_restore -U malrec -d malrec --clean \
-#     --if-exists < /opt/malrec/backups/malrec-YYYY-MM-DD.dump
+#   scripts/restore.sh /opt/malrec/backups/malrec-YYYY-MM-DD.dump malrec \
+#     --clean --if-exists
 #   docker compose start api worker
 set -eu
 DIR=/opt/malrec/backups

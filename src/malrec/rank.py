@@ -116,7 +116,10 @@ RETRIEVE_SQL = """
            c.known_franchise, c.format_class
       FROM eligible_candidates(%(uid)s, %(min_scorers)s, false) c
      WHERE (%(formats)s::text[] IS NULL OR c.format_class = ANY(%(formats)s))
+     ORDER BY c.mal_id
 """
+# ORDER BY: the pool's order reaches its z-scores' sums and the order of
+# ties, and without it the order was whichever the plan gave (2026-11-16)
 
 
 def retrieve(user_id: int, min_scorers: int | None = None,

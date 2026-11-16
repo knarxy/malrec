@@ -9,12 +9,14 @@ copy, and returns the results in the order given - every random draw stays
 with the caller, so the outcome is the one the serial loop produces, to the
 bit (experiments/exp_speed.py).
 
-A worker runs BLAS single-threaded (the processes are the parallelism) and
+A worker runs BLAS single-threaded (the processes are the parallelism; and
+the serial loop too, so the numbers do not depend on the count) and
 never touches the parent's database connections: it gets a pool of its own
-should it need one, and ends without closing anything it inherited. Nothing
-that predicts with a learned order (LightGBM) belongs here: OpenMP in a
-process forked after its parent used OpenMP can hang (the benchmark's
-evaluation did, 2026-11-15).
+should it need one, and ends without closing anything it inherited. OpenMP
+in a process forked after its parent used OpenMP can hang (the benchmark's
+evaluation did, 2026-11-15): the learned orders predict on one thread
+(OrderRanker.predict, NextOrder.score), and a task running past WATCHDOG
+seconds has its stack written to stderr.
 """
 from __future__ import annotations
 
@@ -40,9 +42,19 @@ def _init() -> None:
     db._pool = None
 
 
+# a task running this long has its stack written to stderr (and again every
+# as long): a hang shows where it is instead of only that the run stopped
+WATCHDOG = 900.0
+
+
 def _call(arg):
+    import faulthandler
     fn, x = arg
-    return fn(_state["value"], x)
+    faulthandler.dump_traceback_later(WATCHDOG, repeat=True)
+    try:
+        return fn(_state["value"], x)
+    finally:
+        faulthandler.cancel_dump_traceback_later()
 
 
 def workers() -> int:
@@ -56,7 +68,13 @@ def run(fn: Callable[[Any, T], R], items: Sequence[T], state: Any,
     processes when there are enough items; `fn` a module-level function."""
     n = workers() if n is None else n
     if n <= 1 or len(items) < 2 * n:
-        return [fn(state, x) for x in items]
+        # BLAS on one thread here too: on several, OpenBLAS splits a large
+        # product differently and the last bit can move (the benchmark's
+        # error on 400-entry lists, 2026-11-16) - one thread, the same
+        # numbers on any number of workers
+        from threadpoolctl import threadpool_limits
+        with threadpool_limits(1):
+            return [fn(state, x) for x in items]
     _state["value"] = state
     # what the parent holds stays shared: the cyclic collector writes to every
     # object it scans, which would copy the parent's pages into each worker

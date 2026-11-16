@@ -11,6 +11,8 @@ Parts, each timed:
          (0: all, as a population fit does) at --sizes: the table as is
   pop    the population model's fits (not in the default parts): MF and
          kNN, list co-occurrence, EASE - their matrices hashed
+  next   Up Next's training queries (next_order.active_queries) for the
+         first --users stacker users (not in the default parts), hashed
 
 Both trees should read one frozen catalogue (--frozen FILE, written on first
 use): the worker rewrites titles all day, and a changed row changes a ranker.
@@ -188,15 +190,34 @@ def part_pop(out: dict, cols, profile: str | None) -> None:
         prof.dump_stats(profile)
 
     def h(m) -> str:
+        import scipy.sparse as sp
         if m is None:
             return "-"
-        if hasattr(m, "data"):
+        if sp.issparse(m):
             m = m.tocsr()
             return sha(m.data.tobytes() + m.indices.tobytes() + m.indptr.tobytes())
         return sha(np.ascontiguousarray(m).tobytes())
     out["pop"] = {k: h(getattr(pop, k, None)) for k in ("V", "bias", "sim", "occ", "ease")}
     print(f"pop: fit {out['t_pop_fit']}s, co-occurrence {out['t_pop_occ']}s,"
           f" EASE {out['t_pop_ease']}s", flush=True)
+
+
+def part_next(out: dict, lists: dict, n: int) -> None:
+    """Up Next's training queries (next_order.active_queries) for the first
+    --users stacker users, hashed."""
+    from malrec.recsys import next_order
+    sub = {u: lists[u] for u in sorted(lists)[:n]} if n else lists
+    # one moment for every run (today's start, UTC): the training windows
+    # move with the clock, and two runs minutes apart would cut lists apart
+    end = dt.datetime.now(dt.UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    t = time.time()
+    Xs, ys, us = next_order.active_queries(sub, end)
+    out["t_next"] = round(time.time() - t, 1)
+    out["next"] = sha(b"".join(np.ascontiguousarray(x).tobytes() for x in Xs)
+                      + b"".join(np.asarray(y, dtype=np.int64).tobytes() for y in ys)
+                      + np.asarray(us, dtype=np.int64).tobytes())
+    out["next_queries"] = len(ys)
+    print(f"next: {len(sub)} users, {len(ys)} queries {out['t_next']}s", flush=True)
 
 
 def compare(a_path: str, b_path: str) -> int:
@@ -244,7 +265,7 @@ def main() -> int:
     print("malrec from", malrec.__file__, flush=True)
     cols = lists = None
     if parts & {"cols", "cal", "pop"}:
-        cols, lists = part_cols(out, lists=bool(parts & {"cols", "ltr", "cal"}))
+        cols, lists = part_cols(out, lists=bool(parts & {"cols", "ltr", "cal", "next"}))
     if "ltr" in parts:
         part_ltr(out, lists if lists is not None else ltr.stacker_lists(2400), a.users,
                  a.profile, a.frozen)
@@ -252,6 +273,8 @@ def main() -> int:
         part_cal(out, cols, a.cal_users, tuple(int(s) for s in a.sizes.split(",")), a.frozen)
     if "pop" in parts:
         part_pop(out, cols, a.profile_pop)
+    if "next" in parts:
+        part_next(out, lists if lists is not None else ltr.stacker_lists(2400), a.users)
     out.pop("code")
     if a.out:
         with open(a.out, "w") as f:

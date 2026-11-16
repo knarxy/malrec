@@ -122,7 +122,7 @@ import numpy as np
 from malrec import rank
 from malrec.config import settings
 from malrec.eval import spearman
-from malrec.recsys import backlog, ltr, next_order, popularity
+from malrec.recsys import backlog, ltr, next_order, parallel, popularity
 from malrec.recsys import pool as discovery_pool
 from malrec.recsys.cf import CFParams, PopulationModel
 from malrec.recsys.hybrid import fit_stacker, fit_user, split_user
@@ -1027,6 +1027,11 @@ def setup(t0: float | None = None) -> SimpleNamespace:
     return SimpleNamespace(**{k: found[k] for k in SETUP})
 
 
+def _evaluate(evaluate, args):
+    """run()'s evaluate(*args) on a worker (recsys/parallel.py)."""
+    return evaluate(*args)
+
+
 def run(max_eval: int) -> dict:
     t0 = time.time()
     s = setup(t0)
@@ -1193,9 +1198,15 @@ def run(max_eval: int) -> dict:
     for group, budget, most in groups:
         per, tops, pops = {}, [], []
         urng = np.random.default_rng(SEED + budget)
+        # every draw here, in C's order; the users are evaluated a chunk at a
+        # time on config.train_workers processes (recsys/parallel.py) and taken
+        # in that order until `most` have metrics - the users and numbers the
+        # serial loop gets (a draw for a user after the last changes nothing).
+        # The learned orders predict on one thread (OrderRanker.predict): an
+        # OpenMP team in a process forked after the parent used OpenMP can
+        # hang, as this loop did on 2026-11-15 before that
+        todo = []
         for u in C:
-            if len(per) >= most:
-                break
             es = entries[u]
             scored_all = [(e["mal_id"], float(e["score"]), e["at"]) for e in es if e["score"] > 0]
             logged = backlog.backlog(es, BACKLOG_EVAL) if ASOF is not None else set()
@@ -1223,18 +1234,23 @@ def run(max_eval: int) -> dict:
                      and e["status"] != "plan_to_watch" and e["mal_id"] not in logged}
             planned = {e["mal_id"] for e in es if e["at"] >= cutoff
                        and e["status"] == "plan_to_watch"}
-            # serial on purpose: evaluate() predicts with the learned orders
-            # (LightGBM, OpenMP), which a process forked after the parent used
-            # OpenMP can hang in (2026-11-15) - recsys/parallel.py is for the
-            # training loops, which never predict with them
-            m, top = evaluate(seen, cutoff, listed, [m for m, _, _ in test_s],
-                              np.array([s for _, s, _ in test_s]), liked, disliked, (1.0, 0.0),
-                              history, began, planned)
-            if m is None:
-                continue
-            per[str(u)] = m
-            tops.append(set(top))
-            pops.extend(store.rows[x].get("mal_popularity") or 99999 for x in top)
+            todo.append((u, (seen, cutoff, listed, [m for m, _, _ in test_s],
+                             np.array([s for _, s, _ in test_s]), liked, disliked, (1.0, 0.0),
+                             history, began, planned)))
+        chunk = 8 * parallel.workers()
+        for k in range(0, len(todo), chunk):
+            if len(per) >= most:
+                break
+            part = todo[k:k + chunk]
+            for (u, _), (m, top) in zip(part, parallel.run(_evaluate, [a for _, a in part],
+                                                           evaluate)):
+                if len(per) >= most:
+                    break
+                if m is None:
+                    continue
+                per[str(u)] = m
+                tops.append(set(top))
+                pops.extend(store.rows[x].get("mal_popularity") or 99999 for x in top)
         pairs = list(itertools.islice(itertools.combinations(range(len(tops)), 2), 3000))
         out["groups"][group] = {
             "users": per,

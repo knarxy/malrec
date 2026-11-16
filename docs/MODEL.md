@@ -1000,7 +1000,10 @@ current value.
 
 `eligible_candidates()` is the single definition of "could this be recommended
 to this user", so the API, the CLI and the evaluation harness cannot disagree
-about it.
+about it. It walks the prequel chains of all its titles in one recursive query
+(migration 036; per title it took 0.56 of its 0.57 s), and a list build reads
+it once for all its tabs (`surfaces.Eligible`), ordered by `mal_id` so a tab's
+pool never depends on the query plan.
 
 ## Configuration
 
@@ -1132,10 +1135,15 @@ everyone out. Restore a dump with:
 
 ```bash
 docker compose stop api worker
-docker exec -i malrec-db pg_restore -U malrec -d malrec --clean --if-exists \
-    < backups/malrec-YYYY-MM-DD.dump
+scripts/restore.sh backups/malrec-YYYY-MM-DD.dump malrec --clean --if-exists
 docker compose start api worker
 ```
+
+`scripts/restore.sh` restores everything but the materialized views' data,
+analyzes, then fills the views: a plain `pg_restore` refreshes them before
+any table has statistics, and `sequel_delta` planned blind runs for more
+than 20 minutes instead of seconds. The deploy's migration check, the test
+copy and the simulation restore through it too.
 
 `scripts/deploy.sh` (run by `make dev-up` on a remote host set in `DEV`)
 runs the migrations against a copy of the last backup first, takes a fresh

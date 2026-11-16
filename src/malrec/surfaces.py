@@ -327,27 +327,82 @@ def sequel_delta(deltas: dict, prequel: int, sequel: int) -> float:
 
 AIRING_WINDOW = "7 months"
 
+THIS_SEASON_SQL = """
+    SELECT c.mal_id, c.franchise_id, c.title, c.mal_mean, c.mal_popularity
+      FROM eligible_candidates(%s, %s, false) c
+      JOIN anime a ON a.mal_id = c.mal_id
+     WHERE format_class(a.media_type) = ANY(%s)
+       AND ((a.season_year = %s AND a.season = %s)
+            OR (a.status = 'currently_airing'
+                AND a.start_date >= current_date - %s::interval))
+     ORDER BY c.mal_id
+"""
 
-def _this_season(user_id: int, model: Model, spec: SurfaceSpec, limit: int
+# eligible_candidates once for a whole build, at the lowest scorer bar of the
+# tabs that draw on it, with what each tab filters on; the tabs take their
+# rows from it with the conditions of their own queries (Eligible)
+ELIGIBLE_SQL = """
+    SELECT c.mal_id, c.franchise_id, c.title, c.mal_mean, c.mal_popularity,
+           c.known_franchise, c.format_class,
+           coalesce(a.mal_num_scoring_users, 0) AS scorers,
+           coalesce((a.season_year = %(year)s AND a.season = %(season)s)
+                    OR (a.status = 'currently_airing'
+                        AND a.start_date >= current_date - %(window)s::interval),
+                    false) AS airing
+      FROM eligible_candidates(%(uid)s, %(min_scorers)s, false) c
+      JOIN anime a ON a.mal_id = c.mal_id
+     ORDER BY c.mal_id
+"""
+RETRIEVE_KEYS = ("mal_id", "franchise_id", "title", "mal_mean", "mal_popularity",
+                 "known_franchise", "format_class")              # rank.RETRIEVE_SQL's
+SEASON_KEYS = RETRIEVE_KEYS[:5]                                 # THIS_SEASON_SQL's
+POOLED = ("safe_bets", "discover", "hidden_gems", "this_season")
+
+
+class Eligible:
+    """A build's candidates (eligible_candidates), read once: it ran four
+    times, its prerequisite chain walked per title each time - 1.5 s of a
+    262-entry list's 3.4 s rebuild (2026-11-16). retrieve() and
+    this_season() return the rows rank.retrieve and THIS_SEASON_SQL would,
+    in their order (all three by mal_id)."""
+
+    def __init__(self, user_id: int):
+        self.user_id = user_id
+        self._rows: list[dict] | None = None
+
+    def rows(self) -> list[dict]:
+        if self._rows is None:
+            year, season = _current_season()
+            self._rows = query(ELIGIBLE_SQL, {
+                "uid": self.user_id, "year": year, "season": season, "window": AIRING_WINDOW,
+                "min_scorers": min(SPECS[s].min_scorers for s in POOLED)})
+        return self._rows
+
+    def retrieve(self, min_scorers: int, formats: list[str] | None) -> list[dict]:
+        rows = [{k: r[k] for k in RETRIEVE_KEYS} for r in self.rows()
+                if r["scorers"] >= min_scorers and (formats is None or r["format_class"] in formats)]
+        log.info("retrieved %d eligible candidates", len(rows))
+        return rows
+
+    def this_season(self, min_scorers: int, formats: list[str]) -> list[dict]:
+        return [{k: r[k] for k in SEASON_KEYS} for r in self.rows()
+                if r["airing"] and r["scorers"] >= min_scorers and r["format_class"] in formats]
+
+
+def _this_season(user_id: int, model: Model, spec: SurfaceSpec, limit: int,
+                 eligible: Eligible | None = None
                  ) -> tuple[list[Candidate], list[Candidate], list[Candidate]]:
     """This season's titles plus anything still airing that began within
     AIRING_WINDOW - a second cour carries over the season boundary, and in a
     season's first weeks few new shows have the ratings to qualify yet
     (2026-10-03: three days into fall the tab held one title while 41 summer
     shows were still airing). The window keeps out decade-long runners."""
-    year, season = _current_season()
-    rows = query(
-        """
-        SELECT c.mal_id, c.franchise_id, c.title, c.mal_mean, c.mal_popularity
-          FROM eligible_candidates(%s, %s, false) c
-          JOIN anime a ON a.mal_id = c.mal_id
-         WHERE format_class(a.media_type) = ANY(%s)
-           AND ((a.season_year = %s AND a.season = %s)
-                OR (a.status = 'currently_airing'
-                    AND a.start_date >= current_date - %s::interval))
-        """,
-        (user_id, spec.min_scorers, spec.formats, year, season, AIRING_WINDOW),
-    )
+    if eligible is not None:
+        rows = eligible.this_season(spec.min_scorers, spec.formats)
+    else:
+        year, season = _current_season()
+        rows = query(THIS_SEASON_SQL, (user_id, spec.min_scorers, spec.formats, year, season,
+                                       AIRING_WINDOW))
     drop, gone = derived_ids(), dismissed_franchises(user_id)
     rows = [r for r in rows if r["mal_id"] not in drop and r["franchise_id"] not in gone]
     if not rows:
@@ -537,21 +592,25 @@ def continuation_ids(user_id: int) -> set[int]:
         "SELECT mal_id FROM recommendation WHERE user_id=%s AND surface='next_up'", (user_id,))}
 
 
-def _gem_rows(user_id: int, skip: set[int], gone: set[int]) -> list[dict]:
+def _gem_rows(user_id: int, skip: set[int], gone: set[int],
+              eligible: Eligible | None = None) -> list[dict]:
     """Hidden Gems' candidates: eligible from its lower scorer bar, in its
     pool (recsys/popularity.py), less `skip` and dismissed franchises."""
     from .recsys.popularity import gem_ids
     spec = SPECS["hidden_gems"]
     gems = gem_ids(settings().gems_popularity)
-    return [r for r in retrieve(user_id, min_scorers=spec.min_scorers, media_types=spec.formats)
+    rows = (eligible.retrieve(spec.min_scorers, spec.formats) if eligible is not None else
+            retrieve(user_id, min_scorers=spec.min_scorers, media_types=spec.formats))
+    return [r for r in rows
             if r["mal_id"] in gems and r["mal_id"] not in skip
             and r["franchise_id"] not in gone]
 
 
-def _hidden_gems(user_id: int, model: Model, spec: SurfaceSpec, limit: int
+def _hidden_gems(user_id: int, model: Model, spec: SurfaceSpec, limit: int,
+                 eligible: Eligible | None = None
                  ) -> tuple[list[Candidate], list[Candidate], list[Candidate]]:
     skip = continuation_ids(user_id) | derived_ids() | known_story_ids(user_id)
-    rows = _gem_rows(user_id, skip, dismissed_franchises(user_id))
+    rows = _gem_rows(user_id, skip, dismissed_franchises(user_id), eligible)
     from .recsys.ltr import context_for
     pool = score_candidates(user_id, model, rows, shortlist=settings().shortlist_size,
                             learned=context_for(user_id, model, "hidden_gems"))
@@ -684,7 +743,11 @@ def long_memory_model(user_id: int, model):
 
 def build_surface(user_id: int, surface: str = "discover", limit: int = 50,
                   model: Model | None = None, run_id: int | None = None,
-                  persist: bool = True, log: bool = True) -> list[Candidate]:
+                  persist: bool = True, log: bool = True,
+                  eligible: Eligible | None = None) -> list[Candidate]:
+    """One tab built and (`persist`) stored. `eligible`: the build's
+    candidates read once for all its tabs (build_all); without it this tab
+    reads its own."""
     if surface not in SPECS:
         raise ValueError(f"unknown surface {surface!r}; expected one of {sorted(SPECS)}")
     spec = SPECS[surface]
@@ -702,15 +765,15 @@ def build_surface(user_id: int, surface: str = "discover", limit: int = 50,
     elif surface == "coming_soon":
         cands = _coming_soon(user_id, model, max(limit, 200))
     elif surface == "this_season":
-        pool, cands, seen = _this_season(user_id, model, spec, limit)
+        pool, cands, seen = _this_season(user_id, model, spec, limit, eligible)
     elif surface == "hidden_gems":
-        pool, cands, seen = _hidden_gems(user_id, model, spec, limit)
+        pool, cands, seen = _hidden_gems(user_id, model, spec, limit, eligible)
     else:
         skip = continuation_ids(user_id) | derived_ids() | known_story_ids(user_id)
         gone = dismissed_franchises(user_id)
-        rows = [r for r in retrieve(user_id, min_scorers=spec.min_scorers,
-                                    media_types=spec.formats)
-                if r["mal_id"] not in skip and r["franchise_id"] not in gone]
+        found = (eligible.retrieve(spec.min_scorers, spec.formats) if eligible is not None else
+                 retrieve(user_id, min_scorers=spec.min_scorers, media_types=spec.formats))
+        rows = [r for r in found if r["mal_id"] not in skip and r["franchise_id"] not in gone]
         long_model, mix = None, 0.0
         if surface == "safe_bets" and settings().safe_bets_memory_mix > 0:
             long_model = long_memory_model(user_id, model)
@@ -747,7 +810,7 @@ def build_surface(user_id: int, surface: str = "discover", limit: int = 50,
             # kept under its name for filtered reads (read_ranked) but logged
             # as shown only here
             gems = build_surface(user_id, "hidden_gems", limit=limit, model=model,
-                                 run_id=run_id, persist=persist, log=False)
+                                 run_id=run_id, persist=persist, log=False, eligible=eligible)
             for g in gems:
                 if not any(r.get("kind") == "deep_cut" for r in g.reasons):
                     g.reasons.append({"kind": "deep_cut"})
@@ -843,12 +906,14 @@ def build_all(user_id: int, limit: int = BUILD_LIMIT) -> dict[str, int]:
     from .refresh import fingerprint
     built_from = fingerprint(user_id)
     model, run_id = load_or_train(user_id)
+    eligible = Eligible(user_id)
     out = {}
     # next_up first (the discovery lists leave its titles to it), then
     # safe_bets before discover (which starts where safe_bets ends)
     # (Hidden Gems inside Discover is built by Discover's build)
     for s in ("next_up",) + tuple(x for x in shown_surfaces() if x != "next_up"):
-        out[s] = len(build_surface(user_id, s, limit=limit, model=model, run_id=run_id))
+        out[s] = len(build_surface(user_id, s, limit=limit, model=model, run_id=run_id,
+                                   eligible=eligible))
     execute("UPDATE app_user SET built_from = %s WHERE id = %s", (built_from, user_id))
     return out
 

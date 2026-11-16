@@ -36,3 +36,31 @@ def test_a_worker_never_touches_the_parents_pool(monkeypatch):
     monkeypatch.setattr(db, "_pool", sentinel)
     assert all(parallel.run(_pool_seen, list(range(16)), None, n=2))
     assert db._pool is sentinel
+
+
+def test_the_population_model_is_the_same_on_forked_processes(monkeypatch):
+    """cf: the similarity blocks and the ALS sweeps on workers give the
+    matrices the single process does, to the bit."""
+    import numpy as np
+
+    from malrec.config import settings
+    from malrec.recsys import cf
+    rng = np.random.default_rng(4)
+    # 4,400 titles: nine similarity blocks of 512, enough to fork for
+    u = rng.integers(0, 1500, 90_000)
+    i = rng.integers(0, 4400, 90_000)
+    keep = np.unique(np.column_stack([u, i]), axis=0, return_index=True)[1]
+    u, i = u[keep], i[keep]
+    s = rng.integers(1, 11, len(u)).astype(np.float64)
+    monkeypatch.setattr(cf, "ALS_SPAN", 128)          # spans enough to fork for
+
+    def fit(workers):
+        monkeypatch.setattr(settings(), "train_workers", workers)
+        m = cf.PopulationModel(cf.CFParams(mf_iters=3)).fit(u, i, s)
+        return m.fit_occurrence(u, i)
+    one, four = fit(1), fit(4)
+    assert np.array_equal(one.V, four.V)
+    for a, b in ((one.sim, four.sim), (one.occ, four.occ)):
+        assert a is not None and b is not None
+        assert np.array_equal(a.indptr, b.indptr) and np.array_equal(a.indices, b.indices)
+        assert np.array_equal(a.data.view(np.uint64), b.data.view(np.uint64))

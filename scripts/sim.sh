@@ -35,10 +35,8 @@ up)
         echo "== $DB from $latest"
         docker exec malrec-db dropdb -U malrec --if-exists "$DB"
         docker exec malrec-db createdb -U malrec "$DB"
-        docker exec -i malrec-db pg_restore -U malrec -d "$DB" --no-owner < "$latest" \
-            > /dev/null 2>&1 || true
-        # restored without planner statistics: migrations and the first lists crawl
-        docker exec malrec-db vacuumdb -U malrec -d "$DB" --analyze-only -q
+        # with planner statistics before the views are filled (restore.sh)
+        scripts/restore.sh "$latest" "$DB" --no-owner > /dev/null 2>&1 || true
     fi
     docker compose --profile lab run -d --rm --name "$NAME" -p "127.0.0.1:$PORT:18000" \
         ${SIM_USER:+-e SIM_USER="$SIM_USER"} lab sh -c \

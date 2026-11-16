@@ -42,8 +42,7 @@ if [ -n "$latest" ]; then
     # pg_restore reports harmless errors (object owners, the extension's
     # comment) with a non-zero exit, so the restore is judged by its result:
     # a copy without accounts or sample would let any migration pass
-    docker exec -i malrec-db pg_restore -U malrec -d "$SCRATCH" --no-owner < "$latest" \
-        > "$LOG" 2>&1 || true
+    scripts/restore.sh "$latest" "$SCRATCH" --no-owner > "$LOG" 2>&1 || true
     restored=$(docker exec malrec-db psql -U malrec -d "$SCRATCH" -Atc \
         "SELECT (SELECT count(*) FROM app_user) || ' ' || (SELECT count(*) FROM cf_rating)" \
         2>/dev/null || echo "0 0")
