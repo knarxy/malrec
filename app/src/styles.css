@@ -402,12 +402,15 @@ img.avatar { object-fit: cover; background: var(--surface-2); }
   padding: 8px 14px; border-top: 1px solid var(--line-soft);
 }
 .card-actions > .link { margin-left: auto; }
-.card-actions button.planned, .card-actions button.planned:hover:not(:disabled) {
+.card-actions button.planned, .card-actions button.planned:hover:not(:disabled),
+.drawer-actions button.planned, .drawer-actions button.planned:hover:not(:disabled) {
   border-color: var(--good); color: var(--good); background: var(--good-bg);
 }
 .rate select { font-size: 14px; }
 .card-msg { font-size: 13px; color: var(--warn); line-height: 1.35; padding: 0 14px 6px; }
 .rate .card-msg { padding: 4px 0 0; }
+.drawer-actions { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; }
+.drawer-msg { padding: 6px 0 0; }
 
 /* phone: the reasons flow around the cover, the actions become a 2x2 grid */
 @media (max-width: 560px) {
@@ -428,6 +431,8 @@ img.avatar { object-fit: cover; background: var(--surface-2); }
   .card-actions button, .card-actions select { min-height: 44px; width: 100%; font-size: 15px; }
   .card-actions > .link { margin: 0; border: 1px solid var(--field-line); }
   .rate { min-width: 0; }
+  .drawer-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .drawer-actions button, .drawer-actions select { min-height: 44px; width: 100%; font-size: 15px; }
 }
 
 /* ---------------------------------------------------------------- states */

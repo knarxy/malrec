@@ -1,8 +1,9 @@
 """The end-to-end simulation's browser (`make sim-shots`): the app as a phone
 and as a desktop browser, Firefox headless through Selenium. Per viewport:
-the start page, each --search (its results, then the first hit's drawer, top
-and its "Why"/"Is it for you?" section), and the first card's full
-reasoning; screenshots to --out, each drawer's text printed.
+the start page, each --search (its results, then the first hit's drawer: top,
+its "Why"/"Is it for you?" section and the blend with the shown score),
+and the first card's full reasoning; screenshots to --out, each drawer's
+text printed.
 
 Runs on the machine with the frontend (`make sim-ui`, the API through `make
 sim-tunnel`), in its own venv (`make sim-shots` makes .venv-ui). Read the
@@ -58,6 +59,11 @@ def drawer(d, out: Path, name: str) -> None:
         d.execute_script("arguments[0].scrollIntoView({block: 'start'})", heads[0])
         time.sleep(0.6)
         d.save_screenshot(str(out / f"{name}-drawer-why.png"))
+    weigh = d.find_elements(By.CSS_SELECTOR, ".drawer .whypanel .weigh")
+    if weigh:                                       # the blend and the shown score's line
+        d.execute_script("arguments[0].scrollIntoView({block: 'center'})", weigh[0])
+        time.sleep(0.6)
+        d.save_screenshot(str(out / f"{name}-drawer-weigh.png"))
     print(f"{name}: {d.find_element(By.CSS_SELECTOR, '.drawer').text.replace(chr(10), ' | ')}\n")
     d.find_element(By.CSS_SELECTOR, ".drawer .close").click()
     time.sleep(0.6)

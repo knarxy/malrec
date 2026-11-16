@@ -177,7 +177,7 @@ export interface Breakdown {
   /** tested on the newest ratings (long lists), not set from list size */
   share_measured?: boolean
   raw: number
-  calibration: { slope: number; intercept: number }
+  calibration: { slope: number; intercept: number; source?: 'own' | 'population' }
   shown: number
   up: { label: string; value: number }[]
   down: { label: string; value: number }[]

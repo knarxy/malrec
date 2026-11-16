@@ -325,6 +325,8 @@ function Main({ lang, setLangState }: { lang: Lang; setLangState: (l: Lang) => v
   const [note, setNote] = useState('')
   const [profile, setProfile] = useState<Profile | null>(null)
   const [detail, setDetail] = useState<Recommendation | null>(null)
+  // where the open drawer came from: a tab (undefined), 'search' or 'tag'
+  const [detailFrom, setDetailFrom] = useState<string | undefined>()
   const [searchOpen, setSearchOpen] = useState(false)     // the phone layout's search row
   const [tag, setTag] = useState<string | null>(null)
   const [tagOnTop, setTagOnTop] = useState(false)
@@ -379,6 +381,7 @@ function Main({ lang, setLangState }: { lang: Lang; setLangState: (l: Lang) => v
   const openDetail = useCallback((r: Recommendation, from?: string) => {
     if (isOwn) track({ kind: 'details_open', surface: from ?? active, mal_id: r.mal_id, rank: r.rank })
     setDetail(r)
+    setDetailFrom(from)
     setTagOnTop(false)
   }, [isOwn, active])
 
@@ -717,7 +720,8 @@ function Main({ lang, setLangState }: { lang: Lang; setLangState: (l: Lang) => v
 
       {/* whichever was opened last lies on top */}
       {tag && tagOnTop && detail && (
-        <Details item={detail} user={user} surface={active} canRate={isOwn} onClose={() => setDetail(null)} onRated={onRated} />
+        <Details key={detail.mal_id} item={detail} user={user} surface={active} from={detailFrom}
+                 canRate={isOwn} onClose={() => setDetail(null)} onRated={onRated} />
       )}
       {tag && (
         <TagPanel tag={tag} user={user} onClose={() => setTag(null)} onOpen={(id) => {
@@ -725,7 +729,8 @@ function Main({ lang, setLangState }: { lang: Lang; setLangState: (l: Lang) => v
         }} />
       )}
       {detail && !(tag && tagOnTop) && (
-        <Details item={detail} user={user} surface={active} canRate={isOwn} onClose={() => setDetail(null)} onRated={onRated} />
+        <Details key={detail.mal_id} item={detail} user={user} surface={active} from={detailFrom}
+                 canRate={isOwn} onClose={() => setDetail(null)} onRated={onRated} />
       )}
       {quiz && <Quiz onClose={() => setQuiz(false)} onRated={onRated} />}
       {together && <Together onClose={() => setTogether(false)} linkToken={linkToken}

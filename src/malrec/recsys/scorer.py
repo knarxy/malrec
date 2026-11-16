@@ -461,6 +461,12 @@ class HybridScorer:
                  if self._scores.get(rid) is not None]
         a, b = (self.list_calibration if on_list and self.list_calibration
                 else self.calibration)
+        # what the line was fitted on, for the panel's sentence: the user's own
+        # newest ratings, or population users with a list this long
+        # (train_hybrid; the list map is always the population's)
+        fitted = (self.metrics or {}).get("calibration") or {}
+        source = ("population" if (on_list and self.list_calibration) or "source" in fitted
+                  else "own")
 
         def side(c: dict[str, float]) -> dict:
             its = sorted(((lbl, float(v)) for lbl, v in c.items() if abs(v) >= 0.01),
@@ -478,7 +484,8 @@ class HybridScorer:
             # (service.blend_mode), not set from list size
             "share_measured": um.mode == "blend",
             "raw": round(raw, 2),
-            "calibration": {"slope": round(float(a), 3), "intercept": round(float(b), 3)},
+            "calibration": {"slope": round(float(a), 3), "intercept": round(float(b), 3),
+                            "source": source},
             "shown": round(float(np.clip(a * raw + b, 1.0, 10.0)), 2),
             "up": up, "down": down, "because_you_liked": liked,
             # each side's own reasons, in that side's points (the "two voices")

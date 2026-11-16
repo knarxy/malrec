@@ -431,11 +431,22 @@ function WhyPanel({ user, mal_id, surface, rank, rated }: {
         ) : (
           <p>{t('why2.only_them')}</p>
         )}
+        {/* the calibration line read at this estimate: how far estimates like
+            it were off on the ratings it was fitted on (the user's newest, or
+            population users' with a list this long) */}
         <p>
-          {Math.abs(trim) < 0.05 ? t('why2.kept')
-            : trim < 0 ? t('why2.trim_down') : t('why2.trim_up')}{' '}
-          <b>{b.shown.toFixed(2)}</b>{' '}
-          <span style={{ color: 'var(--muted)' }}>({t('why2.mean', { m: b.your_mean.toFixed(2) })})</span>
+          {Math.abs(trim) < 0.05 ? (
+            <>
+              {t('why2.kept')} <b>{b.shown.toFixed(2)}</b>{' '}
+              <span style={{ color: 'var(--muted)' }}>({t('why2.mean', { m: b.your_mean.toFixed(2) })})</span>
+            </>
+          ) : (
+            <>
+              {t(`why2.trim${b.calibration.source === 'population' ? '_pop' : ''}_${trim < 0 ? 'down' : 'up'}`,
+                { d: Math.abs(trim).toFixed(2) })}{' '}
+              <b>{b.shown.toFixed(2)}</b>.
+            </>
+          )}
         </p>
       </div>
 
@@ -482,11 +493,13 @@ function WhyPanel({ user, mal_id, surface, rank, rated }: {
 
 /** Slide-over with the full synopsis, the "why", and tag-space neighbours. */
 export function Details({
-  item, user, surface, canRate, onClose, onRated,
+  item, user, surface, from, canRate, onClose, onRated,
 }: {
   item: Recommendation
   user: string
   surface: string
+  /** 'search' or 'tag' when opened from there, else the tab's card */
+  from?: string
   canRate: boolean
   onClose: () => void
   onRated: (mal_id: number) => void
@@ -494,6 +507,9 @@ export function Details({
   const { t, label } = useI18n()
   const [similar, setSimilar] = useState<SimilarHit[] | null>(null)
   const [score, setScore] = useState(item.list_score ?? 0)
+  const [listStatus, setListStatus] = useState<string | null>(item.list_status ?? null)
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState<string | null>(null)
 
   useEffect(() => {
     let alive = true
@@ -505,6 +521,25 @@ export function Details({
   const rated = score > 0 ? score : null
   // opened from search, a tag or similar titles rather than from a tab
   const browsed = !(item.rank > 0)
+  const planned = listStatus === 'plan_to_watch'
+  // a looked-up title can be planned here as on a card (a tab's card keeps
+  // its own button, so the drawer opened from it does not repeat it); what
+  // is on the list otherwise is not ours to touch
+  const canPlan = canRate && browsed && (!listStatus || planned)
+
+  async function toggleQueue() {
+    setBusy(true)
+    setMsg(null)
+    try {
+      const r = planned ? await api.unqueue(item.mal_id, from ?? surface)
+        : await api.queue(item.mal_id, from ?? surface)
+      setListStatus(r.list_status)
+    } catch (e) {
+      setMsg(e instanceof ApiError ? e.message : t('Could not reach MyAnimeList.'))
+    } finally {
+      setBusy(false)
+    }
+  }
 
   return (
     <div className="drawer-bg" onClick={onClose}>
@@ -522,8 +557,8 @@ export function Details({
             {rated
               ? predicted !== null && <div className="likely">{t('hero.predicted', { p: predicted.toFixed(1) })}</div>
               : !unaired(item) && <Likely item={item} />}
-            {!rated && browsed && item.list_status && (
-              <div className="likely">{t('hero.on_list', { s: t(`status.${item.list_status}`) })}</div>
+            {!rated && browsed && listStatus && !canPlan && (
+              <div className="likely">{t('hero.on_list', { s: t(`status.${listStatus}`) })}</div>
             )}
           </div>
         </div>
@@ -547,10 +582,21 @@ export function Details({
           </div>
         </div>
 
-        {canRate && !unaired(item) && (
-          <RateControl item={{ ...item, list_score: score }}
-                       onRated={(s) => { setScore(s); onRated(item.mal_id) }} />
+        {canRate && (canPlan || !unaired(item)) && (
+          <div className="drawer-actions">
+            {canPlan && (
+              <button className={planned ? 'planned' : 'primary'} onClick={toggleQueue} disabled={busy}
+                      title={planned ? t('queue.remove') : t('queue.add')}>
+                {busy ? '…' : planned ? t('✓ Planned') : t('+ Plan to watch')}
+              </button>
+            )}
+            {!unaired(item) && (
+              <RateControl item={{ ...item, list_score: score }}
+                           onRated={(s, st) => { setScore(s); setListStatus(st); onRated(item.mal_id) }} />
+            )}
+          </div>
         )}
+        {msg && <div className="card-msg drawer-msg">{msg}</div>}
 
         <Why reasons={item.reasons ?? []} />
 

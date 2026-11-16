@@ -468,3 +468,25 @@ def test_calibration_is_monotonic_and_bounded(db, user_id):
     out = model.calibrate(raw)
     assert np.all(np.diff(out) >= -1e-9), "calibration reordered predictions"
     assert out.min() >= 1.0 and out.max() <= 10.0
+
+
+def test_the_breakdown_names_what_its_calibration_was_fitted_on(db, user_id):
+    """The panel says whose ratings the shown score was corrected on: the
+    user's own newest (a fit of their own) or population users with a list
+    this long (train_hybrid's fallback, and every list map)."""
+    from malrec.model import load_latest
+    from malrec.recsys.scorer import HybridScorer
+
+    model, _ = load_latest(user_id)
+    if not isinstance(model, HybridScorer):
+        pytest.skip("no hybrid model trained")
+    mid = scalar("""SELECT a.mal_id FROM anime a WHERE coalesce(a.mal_num_scoring_users, 0) > 5000
+                      AND NOT EXISTS (SELECT 1 FROM list_entry le
+                                       WHERE le.user_id = %s AND le.mal_id = a.mal_id)
+                    ORDER BY a.mal_id LIMIT 1""", (user_id,))
+    b = model.breakdown(mid, on_list=False)
+    assert b is not None
+    fitted = model.metrics.get("calibration") or {}
+    assert b["calibration"]["source"] == ("population" if "source" in fitted else "own")
+    if model.list_calibration:
+        assert model.breakdown(mid, on_list=True)["calibration"]["source"] == "population"
