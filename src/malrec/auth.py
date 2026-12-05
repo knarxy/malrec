@@ -619,6 +619,8 @@ def rate(mal_id: int, body: RateIn, s: ApprovedSession, source: str | None = Non
     execute("INSERT INTO feedback (user_id, mal_id, action, surface) VALUES (%s,%s,'rated',%s)",
             (uid, mal_id, "quiz" if source == "quiz" else None))
     tasks.enqueue("rebuild", uid)
+    from .model import warm
+    warm(uid)       # the list changed: the next drawer's model, fitted now
     return {"mal_id": mal_id, "list_status": new_status, "list_score": body.score,
             "refreshing": True}
 

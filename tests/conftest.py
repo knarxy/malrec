@@ -47,3 +47,5 @@ def _code_defaults(monkeypatch):
     monkeypatch.setattr(cfg, "order_ranker_short", 0)
     monkeypatch.setattr(cfg, "ranker_signal_features", "")
     monkeypatch.setattr(cfg, "discover_gems_every", 0)
+    # no background fits outliving a test's patches
+    monkeypatch.setattr(cfg, "model_warmup", False)

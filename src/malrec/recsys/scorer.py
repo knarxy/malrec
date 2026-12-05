@@ -385,6 +385,9 @@ class HybridScorer:
         consensus_labels = {_STACK_LABELS.get(n) for n in _STACK_CONSENSUS} | {
             _label(n) for n in CONSENSUS_FEATURES} | {"a popular title", "under the radar",
             "rarely dropped", "often dropped", "divides opinion", "broadly liked"}
+        # `novelty` no longer decides the deep-cut flag (kept for the callers)
+        from .popularity import deep_cut_ids
+        deep = deep_cut_ids()
 
         out = []
         for k, m in enumerate(ids):
@@ -424,7 +427,10 @@ class HybridScorer:
                     reasons.append({"kind": "drivers", "items": picked,
                                     "personal_share": round(1 - acclaim / total, 3),
                                     "has_affinity": linked})
-            if novelty is not None and k < len(novelty) and novelty[k] > 0.85:
+            # a deep cut by the Hidden Gems pool's rule, never what is airing
+            # or just began (popularity.deep_cut_ids; raw popularity flagged
+            # nearly every new show)
+            if m in deep:
                 reasons.append({"kind": "deep_cut"})
             out.append(reasons)
         return out

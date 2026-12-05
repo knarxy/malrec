@@ -84,18 +84,52 @@ def is_gem(row: dict, rule: str, cuts: tuple[float, float] | None, today: dt.dat
     return grown(row.get("members"), row.get("start_date"), today) < cut
 
 
-_cache: dict = {"day": None, "ids": frozenset()}
+# A card calls a title a deep cut ("Geheimtipp") when it is in the Hidden
+# Gems pool and its audience has had time to form: not airing and at least
+# this many days past its start. MAL's raw rank put 407 of the 412 This Season
+# cards in the accounts' top 30 under the flag (2026-12-05): a show weeks
+# old is little known only because it is new.
+DEEP_CUT_DAYS = 120
+
+_cache: dict = {"day": None, "ids": frozenset(), "deep": frozenset()}
+
+
+def _load(rule: str) -> None:
+    today = dt.datetime.now(dt.UTC).date()
+    if _cache["day"] == (today, rule):
+        return
+    from ..db import query
+    rows = query("SELECT mal_id, mal_popularity, mal_num_list_users AS members, start_date,"
+                 "       status FROM anime")
+    cuts = bars(r["members"] for r in rows)
+    gems = [r for r in rows if is_gem(r, rule, cuts, today)]
+    _cache["ids"] = frozenset(r["mal_id"] for r in gems)
+    _cache["deep"] = frozenset(r["mal_id"] for r in gems if settled(r, today))
+    _cache["day"] = (today, rule)
+
+
+def settled(row: dict, today: dt.date) -> bool:
+    """Finished airing, or begun at least DEEP_CUT_DAYS ago (status, start_date):
+    how little known it is says something about it, not about its age."""
+    start = row.get("start_date")
+    if start is None or row.get("status") in ("currently_airing", "not_yet_aired"):
+        return False
+    return (today - start).days >= DEEP_CUT_DAYS
 
 
 def gem_ids(rule: str) -> frozenset[int]:
     """Every catalogue title in the Hidden Gems pool under `rule` today
     (computed once a day: the bars need the whole catalogue)."""
-    today = dt.datetime.now(dt.UTC).date()
-    if _cache["day"] != (today, rule):
-        from ..db import query
-        rows = query("SELECT mal_id, mal_popularity, mal_num_list_users AS members, start_date"
-                     "  FROM anime")
-        cuts = bars(r["members"] for r in rows)
-        _cache["ids"] = frozenset(r["mal_id"] for r in rows if is_gem(r, rule, cuts, today))
-        _cache["day"] = (today, rule)
+    _load(rule)
     return _cache["ids"]
+
+
+def deep_cut_ids(rule: str | None = None) -> frozenset[int]:
+    """The titles a card may flag as a deep cut: gem_ids(rule) that are
+    settled (not airing, DEEP_CUT_DAYS past their start). One definition for
+    every tab, the Why panel and the filtered reads."""
+    if rule is None:
+        from ..config import settings
+        rule = settings().gems_popularity
+    _load(rule)
+    return _cache["deep"]

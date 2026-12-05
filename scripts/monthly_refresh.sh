@@ -76,10 +76,12 @@ elif echo "$fit" | grep -q '"activated"'; then
     # independent, so the same models as one after the other
     docker exec malrec-db psql -U malrec -d malrec -Atc \
         "SELECT mal_username FROM app_user WHERE status = 'approved' ORDER BY id" \
-        | xargs -r -n 1 -P "${REBUILD_JOBS:-3}" sh -c '
+        | BLAS1="-e OMP_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 -e MKL_NUM_THREADS=1" \
+          xargs -r -n 1 -P "${REBUILD_JOBS:-3}" sh -c '
             # per user, so one broken account (e.g. no scores yet) cannot stop the rest
-            if docker exec malrec-api malrec train --user "$0" >/dev/null \
-               && docker exec malrec-api malrec build-all --user "$0" --limit 60 >/dev/null; then
+            # one BLAS thread each: REBUILD_JOBS of them share the 2 CPUs of the API
+            if docker exec $BLAS1 malrec-api malrec train --user "$0" >/dev/null \
+               && docker exec $BLAS1 malrec-api malrec build-all --user "$0" --limit 60 >/dev/null; then
                 echo "rebuilt $0"
             else
                 echo "rebuild of $0 FAILED (continuing)"

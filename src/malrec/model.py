@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import logging
+import os
 import pickle
 import threading
 from collections import OrderedDict
@@ -383,9 +384,16 @@ def load_latest(user_id: int) -> tuple[Model, int] | tuple[None, None]:
     return TasteModel.loads(bytes(row["artifact"])), row["id"]
 
 
+# A cached model is fresh for _SCORER_TTL; up to _SCORER_MAX_AGE it is still
+# served while a background thread refits it, and only past that (or once the
+# list, the model run or the population model changed) does a request wait
+# for the fit. Every 10 minutes the detail drawer's first request used to
+# refit the model - seconds on a long list (2026-12-05).
 _SCORER_TTL = 600.0
+_SCORER_MAX_AGE = 1800.0
 _scorers: OrderedDict[int, tuple[float, tuple | None, Model, int | None]] = OrderedDict()
 _scorer_lock = threading.Lock()
+_fitting: dict[int, threading.Event] = {}       # user -> set when their fit ends
 
 _VERSION_SQL = """
     SELECT (SELECT max(id) FROM model_run WHERE user_id = %(u)s) AS run,
@@ -403,25 +411,100 @@ def cached_model(user_id: int) -> tuple[Model, int | None]:
     the active population model are unchanged (the worker retrains in another
     process), and at most `scorer_cache_size` users are kept, least recently
     used first out: each costs ~20 MB, and the cache used to grow with every
-    user seen since the last restart."""
+    user seen since the last restart. A user's model is fitted by one thread
+    at a time; another request for it waits for that fit (_fit)."""
     import time
     v = one(_VERSION_SQL, {"u": user_id})
     key = (v["run"], v["pop"], v["n"], v["at"]) if v else None
     now = time.time()
     with _scorer_lock:
         hit = _scorers.get(user_id)
-        if hit is not None and now - hit[0] < _SCORER_TTL and hit[1] == key:
+        if hit is not None and hit[1] == key and now - hit[0] < _SCORER_MAX_AGE:
             _scorers.move_to_end(user_id)
+            if now - hit[0] >= _SCORER_TTL:
+                _in_background(user_id, key)
             return hit[2], hit[3]
-    model, run_id = load_or_train(user_id)
+    return _fit(user_id, key)
+
+
+def _fit(user_id: int, key: tuple | None, refresh: bool = False) -> tuple[Model, int | None]:
+    """One fit per user at a time: a second caller waits for the first and
+    takes its model when the version is the same. `refresh`: the cached
+    one is only old - fit a new one even though it matches."""
+    import time
+    while True:
+        with _scorer_lock:
+            hit = _scorers.get(user_id)
+            if (not refresh and hit is not None and hit[1] == key
+                    and time.time() - hit[0] < _SCORER_MAX_AGE):
+                _scorers.move_to_end(user_id)
+                return hit[2], hit[3]
+            ev = _fitting.get(user_id)
+            if ev is None:
+                ev = _fitting[user_id] = threading.Event()
+                break
+        ev.wait(120)
+        refresh = False
+    try:
+        now = time.time()
+        model, run_id = load_or_train(user_id)
+        with _scorer_lock:
+            _scorers[user_id] = (now, key, model, run_id)
+            _scorers.move_to_end(user_id)
+            for uid in [u for u, h in _scorers.items() if now - h[0] >= _SCORER_MAX_AGE]:
+                del _scorers[uid]
+            while len(_scorers) > max(1, settings().scorer_cache_size):
+                _scorers.popitem(last=False)
+        return model, run_id
+    finally:
+        with _scorer_lock:
+            _fitting.pop(user_id, None)
+        ev.set()
+
+
+def _in_background(user_id: int, key: tuple | None) -> None:
+    """Refit an old cached model off the request (called under _scorer_lock)."""
+    if user_id in _fitting or not settings().model_warmup:
+        return
+
+    def run():
+        try:
+            _fit(user_id, key, refresh=True)
+        except Exception:                           # the old model keeps serving
+            log.exception("user %s: background refit failed", user_id)
+
+    threading.Thread(target=run, daemon=True, name=f"refit-{user_id}").start()
+
+
+def _after_fork() -> None:
+    """A forked child gets a fresh lock and no fits in flight (see
+    service._after_fork)."""
+    global _scorer_lock
+    _scorer_lock = threading.Lock()
+    _fitting.clear()
+
+
+os.register_at_fork(after_in_child=_after_fork)
+
+
+def warm(user_id: int) -> None:
+    """Have the user's model ready before they ask for it: from a background
+    thread, as cached_model would - a list opened or a title rated now
+    usually means a drawer opened next, and the first fit after a change
+    takes seconds on a long list."""
+    if not settings().model_warmup:
+        return
     with _scorer_lock:
-        _scorers[user_id] = (now, key, model, run_id)
-        _scorers.move_to_end(user_id)
-        for uid in [u for u, h in _scorers.items() if now - h[0] >= _SCORER_TTL]:
-            del _scorers[uid]
-        while len(_scorers) > max(1, settings().scorer_cache_size):
-            _scorers.popitem(last=False)
-    return model, run_id
+        if user_id in _fitting:
+            return
+
+    def run():
+        try:
+            cached_model(user_id)
+        except Exception:
+            log.debug("user %s: no model to warm", user_id, exc_info=True)
+
+    threading.Thread(target=run, daemon=True, name=f"warm-{user_id}").start()
 
 
 def invalidate_scorer(user_id: int) -> None:

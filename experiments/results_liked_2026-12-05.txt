@@ -1,0 +1,316 @@
+Safe Bets by "liked" (2026-12-05, branch testing; bench.py --freeze --whole 300 --asof 182,
+300 held-out users per group, one fit per user for every arm: bench.py --arm).
+
+The owner: Safe Bets by what users will like, Discover by what they will find. The order key
+(prediction + relevance + mix + popularity prior - risk + learned order) answers "what will
+this user begin": the learned orders' labels are begun titles. The prediction is the better
+judge of "liked among what they rated": AUC .745-.80 against the learned order's .64-.67
+(results_objective_2026-11-12.txt). Safe Bets' top 20 agreed with its card scores at
+Spearman .47-.59 (sbrho20); 9-41 % of the reference accounts' top-20 pairs inverted.
+
+The lever (rank.liked_shift, config.safe_bets_liked / safe_bets_liked_pool): the key's first
+POOL titles reordered by (1 - w) z(key) + w z(shown prediction), on the key's scale, the rest
+kept below. Order only: no ranker trains on it, the fingerprint stays.
+
+The metrics (bench.py, 2026-12-05):
+  lauc     Safe Bets' order as an AUC of liked against rated-not-liked and dropped, among the
+           titles judged after the cutoff that were candidates: list order, then pool order,
+           the rest tied (PRIMARY)
+  lndcg    the same as a condensed nDCG over the judged titles, ties sharing their mean
+           discount (PRIMARY)
+  sbrho20  the top 20's order against its card scores (described)
+The gate by each tab's purpose: Safe Bets lauc / lndcg / bad10, Discover disc_ips50 /
+disc_hit10 / disc_r50old, Hidden Gems as before (Holm); Safe Bets' finding (hit10, r50,
+r50old: 10 %) and the two shown tabs' together (any2_r50: 3 %) as non-inferiority guards - an
+arm fails when the upper end of a guard's 2-se interval lies below -margin x base.
+
+0. Two faults found on the way:
+  - the leak: rank.order_terms read the learned order's item columns through
+    service.item_store(), which in the benchmark was the live catalogue - today's scorer
+    counts, popularity and MAL mean for titles judged at a cutoff six months back - since the
+    learned orders came in (2026-10-10). bench.setup pins the store now. Every learned-order
+    weight was measured with it (re-measured: results below, section 3).
+  - a hang: a run that trained the rankers (LightGBM, an OpenMP team in the parent) forked its
+    workers, which waited forever in Booster.model_from_string. Such a run starts afresh once.
+
+Checks of the arms (40 users a group, every value of every user): the base arm against a run
+without arms, lk10 and ow0 against runs of their own - 22,445 to 22,491 values, none differ.
+
+1. Round 1 and 2: change against the base (as served before). * nominal (p < .05), ** past
+   Holm, - nominally worse; guards: the worst verdict per group.
+
+base (as served before; change per arm below):
+  25          lauc 0.6488  lndcg 0.8455  like50 0.6861  bad10 0.0067  hit10 0.0643  r50 0.1528  any2_r50 0.1792  disc_hit10 0.0073  sbrho20 0.4705
+  150         lauc 0.6714  lndcg 0.8549  like50 0.6998  bad10 0.0067  hit10 0.0660  r50 0.1550  any2_r50 0.1790  disc_hit10 0.0100  sbrho20 0.5015
+  400         lauc 0.6901  lndcg 0.8550  like50 0.7148  bad10 0.0070  hit10 0.0810  r50 0.1778  any2_r50 0.2003  disc_hit10 0.0120  sbrho20 0.5852
+  whole lists lauc 0.7155  lndcg 0.8735  like50 0.7336  bad10 0.0077  hit10 0.0767  r50 0.1822  any2_r50 0.2060  disc_hit10 0.0113  sbrho20 0.5828
+
+lk3       (0.3, 150) PASS
+  25          lauc +0.004  lndcg +0.001  like50 +0.013*  bad10 -0.001  hit10 -0.000  r50 -0.002  any2_r50 -0.004  disc_hit10 -0.001  sbrho20 +0.108*  [guards: unclear,within]
+  150         lauc +0.009**  lndcg +0.004  like50 +0.008  bad10 -0.001  hit10 -0.002  r50 -0.003  any2_r50 -0.001  disc_hit10 +0.001  sbrho20 +0.089*  [guards: unclear,within]
+  400         lauc +0.010**  lndcg +0.003  like50 +0.021*  bad10 -0.001  hit10 -0.005-  r50 -0.007-  any2_r50 -0.002  disc_hit10 +0.001  sbrho20 +0.087*  [guards: unclear,within]
+  whole lists lauc +0.008  lndcg +0.005  like50 +0.019*  bad10 -0.000  hit10 -0.004  r50 +0.001  any2_r50 -0.001  disc_hit10 +0.000  sbrho20 +0.116*  [guards: unclear,within]
+
+lk5       (0.5, 150) PASS
+  25          lauc +0.000  lndcg -0.001  like50 +0.016  bad10 -0.001  hit10 -0.004  r50 -0.009-  any2_r50 -0.003  disc_hit10 +0.001  sbrho20 +0.203*  [guards: unclear]
+  150         lauc +0.010  lndcg +0.005  like50 +0.023*  bad10 -0.001  hit10 -0.003  r50 -0.009-  any2_r50 +0.000  disc_hit10 +0.005*  sbrho20 +0.190*  [guards: unclear,within]
+  400         lauc +0.024*  lndcg +0.010*  like50 +0.033*  bad10 -0.002  hit10 -0.010-  r50 -0.013-  any2_r50 -0.004  disc_hit10 +0.004*  sbrho20 +0.180*  [guards: unclear,within]
+  whole lists lauc +0.017*  lndcg +0.008*  like50 +0.027*  bad10 -0.002  hit10 -0.009-  r50 -0.007  any2_r50 -0.000  disc_hit10 +0.004  sbrho20 +0.202*  [guards: unclear,within]
+
+lk7       (0.7, 150) FAIL
+  25          lauc -0.000  lndcg +0.000  like50 +0.020  bad10 -0.001  hit10 -0.013-  r50 -0.022-  any2_r50 -0.006  disc_hit10 +0.003  sbrho20 +0.334*  [guards: INFERIOR,unclear]
+  150         lauc +0.018  lndcg +0.008  like50 +0.044*  bad10 -0.002  hit10 -0.012-  r50 -0.023-  any2_r50 -0.007  disc_hit10 +0.007**  sbrho20 +0.329*  [guards: unclear]
+  400         lauc +0.026*  lndcg +0.012*  like50 +0.041*  bad10 -0.001  hit10 -0.015-  r50 -0.025-  any2_r50 -0.007  disc_hit10 +0.010**  sbrho20 +0.291*  [guards: unclear]
+  whole lists lauc +0.019*  lndcg +0.006  like50 +0.018  bad10 -0.003*  hit10 -0.017-  r50 -0.015-  any2_r50 +0.001  disc_hit10 +0.007*  sbrho20 +0.305*  [guards: INFERIOR,unclear]
+
+lk10      (1.0, 150) FAIL
+  25          lauc -0.006  lndcg -0.007  like50 +0.030  bad10 -0.004*  hit10 -0.031-  r50 -0.044-  any2_r50 -0.020-  disc_hit10 +0.011**  sbrho20 +0.521*  [guards: INFERIOR]
+  150         lauc +0.025*  lndcg +0.013*  like50 +0.036*  bad10 -0.004*  hit10 -0.029-  r50 -0.041-  any2_r50 -0.005  disc_hit10 +0.016**  sbrho20 +0.494*  [guards: INFERIOR,unclear]
+  400         lauc +0.026*  lndcg +0.013*  like50 +0.041*  bad10 -0.002  hit10 -0.032-  r50 -0.045-  any2_r50 -0.005  disc_hit10 +0.018**  sbrho20 +0.412*  [guards: INFERIOR,unclear]
+  whole lists lauc +0.012  lndcg +0.005  like50 +0.025  bad10 -0.004*  hit10 -0.028-  r50 -0.035-  any2_r50 -0.006  disc_hit10 +0.014**  sbrho20 +0.414*  [guards: INFERIOR,unclear]
+
+lk5k60    (0.5, 60) PASS
+  25          lauc +0.000  lndcg -0.001  like50 +0.008  bad10 -0.001*  hit10 -0.004  r50 -0.004  any2_r50 +0.002  disc_hit10 +0.001  sbrho20 +0.223*  [guards: unclear,within]
+  150         lauc +0.001  lndcg +0.003  like50 +0.018*  bad10 -0.001  hit10 -0.003  r50 -0.004  any2_r50 +0.000  disc_hit10 +0.003*  sbrho20 +0.206*  [guards: unclear,within]
+  400         lauc +0.010  lndcg +0.004  like50 +0.027*  bad10 -0.002  hit10 -0.009-  r50 -0.003  any2_r50 -0.003  disc_hit10 -0.003-  sbrho20 +0.189*  [guards: unclear,within]
+  whole lists lauc +0.005  lndcg +0.004  like50 +0.016*  bad10 -0.001  hit10 -0.007-  r50 -0.001  any2_r50 -0.003  disc_hit10 -0.000  sbrho20 +0.213*  [guards: unclear,within]
+
+lk10k60   (1.0, 60) FAIL
+  25          lauc -0.000  lndcg -0.003  like50 +0.009  bad10 -0.002  hit10 -0.024-  r50 -0.018-  any2_r50 -0.010-  disc_hit10 +0.001*  sbrho20 +0.515*  [guards: INFERIOR,unclear]
+  150         lauc +0.002  lndcg +0.006  like50 +0.024*  bad10 -0.004*  hit10 -0.022-  r50 -0.018-  any2_r50 -0.007  disc_hit10 +0.003  sbrho20 +0.488*  [guards: INFERIOR,unclear]
+  400         lauc +0.009  lndcg +0.004  like50 +0.030*  bad10 -0.002  hit10 -0.024-  r50 -0.015-  any2_r50 -0.012-  disc_hit10 -0.000  sbrho20 +0.410*  [guards: INFERIOR,unclear]
+  whole lists lauc +0.002  lndcg +0.003  like50 +0.017  bad10 -0.004*  hit10 -0.028-  r50 -0.012-  any2_r50 -0.011-  disc_hit10 +0.000  sbrho20 +0.409*  [guards: INFERIOR,unclear]
+
+lk5k300   (0.5, 300) PASS
+  25          lauc +0.007  lndcg +0.002  like50 +0.017  bad10 -0.001  hit10 -0.003  r50 -0.009-  any2_r50 -0.003  disc_hit10 +0.002  sbrho20 +0.201*  [guards: unclear]
+  150         lauc +0.019*  lndcg +0.010*  like50 +0.026*  bad10 -0.001  hit10 -0.002  r50 -0.010-  any2_r50 -0.000  disc_hit10 +0.005*  sbrho20 +0.188*  [guards: unclear]
+  400         lauc +0.034**  lndcg +0.014**  like50 +0.035*  bad10 -0.002  hit10 -0.009-  r50 -0.015-  any2_r50 -0.004  disc_hit10 +0.005*  sbrho20 +0.191*  [guards: unclear]
+  whole lists lauc +0.025*  lndcg +0.010*  like50 +0.020*  bad10 -0.002  hit10 -0.010-  r50 -0.012-  any2_r50 -0.003  disc_hit10 +0.005*  sbrho20 +0.214*  [guards: unclear]
+
+lk10k300  (1.0, 300) FAIL
+  25          lauc -0.001  lndcg -0.004  like50 +0.016  bad10 -0.005**  hit10 -0.032-  r50 -0.056-  any2_r50 -0.027-  disc_hit10 +0.014**  sbrho20 +0.521*  [guards: INFERIOR]
+  150         lauc +0.033*  lndcg +0.013  like50 +0.032  bad10 -0.004**  hit10 -0.031-  r50 -0.052-  any2_r50 -0.007  disc_hit10 +0.019**  sbrho20 +0.494*  [guards: INFERIOR,unclear]
+  400         lauc +0.037**  lndcg +0.012  like50 +0.045*  bad10 -0.002  hit10 -0.033-  r50 -0.055-  any2_r50 -0.001  disc_hit10 +0.023**  sbrho20 +0.412*  [guards: INFERIOR,unclear]
+  whole lists lauc +0.028*  lndcg +0.012  like50 +0.009  bad10 -0.004*  hit10 -0.030-  r50 -0.052-  any2_r50 -0.015-  disc_hit10 +0.016**  sbrho20 +0.414*  [guards: INFERIOR,unclear]
+
+ow25      (learned 0.25) PASS
+  25          lauc +0.000  lndcg +0.000  like50 +0.000  bad10 +0.000  hit10 +0.000  r50 +0.000  any2_r50 +0.000  disc_hit10 +0.000  sbrho20 +0.000  [guards: within]
+  150         lauc -0.002  lndcg -0.001  like50 +0.008  bad10 -0.000  hit10 -0.002  r50 -0.005-  any2_r50 +0.002  disc_hit10 +0.005*  sbrho20 +0.037*  [guards: within]
+  400         lauc +0.009  lndcg +0.003  like50 +0.028*  bad10 -0.001  hit10 -0.008-  r50 -0.013-  any2_r50 -0.003  disc_hit10 +0.003  sbrho20 +0.095*  [guards: unclear,within]
+  whole lists lauc +0.006  lndcg +0.004  like50 +0.001  bad10 +0.000  hit10 -0.008-  r50 -0.009-  any2_r50 -0.001  disc_hit10 +0.002  sbrho20 +0.115*  [guards: unclear,within]
+
+ow0       (learned 0) FAIL
+  25          lauc -0.036-  lndcg -0.019-  like50 -0.018  bad10 +0.002  hit10 -0.028-  r50 -0.037-  any2_r50 -0.011-  disc_hit10 +0.013**  sbrho20 -0.353-  [guards: INFERIOR,unclear]
+  150         lauc -0.014  lndcg -0.009  like50 -0.005  bad10 -0.001  hit10 -0.010-  r50 -0.015-  any2_r50 -0.002  disc_hit10 +0.007*  sbrho20 +0.046*  [guards: unclear]
+  400         lauc +0.007  lndcg +0.003  like50 +0.020  bad10 -0.001  hit10 -0.018-  r50 -0.026-  any2_r50 -0.003  disc_hit10 +0.009**  sbrho20 +0.143*  [guards: INFERIOR,unclear]
+  whole lists lauc +0.013  lndcg +0.005  like50 +0.009  bad10 -0.004*  hit10 -0.016-  r50 -0.018-  any2_r50 -0.002  disc_hit10 +0.006*  sbrho20 +0.182*  [guards: INFERIOR,unclear,within]
+
+2. Reading. Every strength buys "liked" with Safe Bets' own finding: the titles the user goes
+   on to watch and like that the key put first leave its top 10 for Discover (disc_hit10 up by
+   about what hit10 loses; any2_r50, the two tabs together, within noise up to 0.5). From 0.7
+   on Safe Bets' top 10 loses more than its 10 % guard. A wider pool (300, the stored
+   shortlist) lets the prediction reach further down the key and gives the largest gains that
+   pass: lk5k300 the only arm with lauc and lndcg past Holm (400 entries), +.019 / +.034 /
+   +.025 at 150 / 400 / whole lists, like50 +.02 to +.035, sbrho20 +.19 to +.21 (card score
+   and order agree at .67-.80 instead of .47-.59). Short lists (25) gain least: there the
+   learned order has the whole share (order_ranker_short) and the prediction is weakest.
+   Without the learned order (ow0) lauc at 25 entries falls .036: it helps "liked" too there.
+   The reference profile (8 splits) moves the same way, more strongly: under lk5k300 lauc
+   +.017 (6 better / 1 worse splits), like50 +.021, and Safe Bets' finding r50 .471 -> .375
+   (0 better / 7 worse), hit10 .388 -> .313, the two tabs together any2_r50 -.058 (1 / 4).
+
+   Adopted (compose file): safe_bets_liked 0.5, safe_bets_liked_pool 300.
+
+3. The existing levers re-measured (on the adopted Safe Bets setting; bench.py --arm, the
+   new arm settings - novelty, memory mix - checked like the others: 22,466 to 22,497 values
+   against runs of their own, none differ). Why: every learned-order weight was set while the
+   benchmark read the live catalogue in the learned orders (section 0), and Safe Bets is now
+   judged by "liked". Change against the base; * nominal, ** past Holm, - nominally worse.
+   Every arm passes the gate.
+
+dw5    discover_ranker_weight 0.5 (0.75): PASS
+  25          disc_ips50 -0.0051  disc_hit10 -0.0010  disc_r50old -0.0125-  disc_bad10 +0.0017-  any2_r50 -0.0073-
+  150         disc_ips50 +0.0011  disc_hit10 -0.0007  disc_r50old -0.0024  disc_bad10 -0.0003  any2_r50 -0.0030
+  400         disc_ips50 -0.0010  disc_hit10 +0.0010  disc_r50old -0.0056  disc_bad10 +0.0000  any2_r50 -0.0017
+  whole lists disc_ips50 +0.0017  disc_hit10 -0.0023  disc_r50old -0.0035  disc_bad10 -0.0010  any2_r50 -0.0029
+
+dw10   discover_ranker_weight 1.0: PASS
+  25          disc_ips50 +0.0055  disc_hit10 +0.0027  disc_r50old +0.0075  disc_bad10 -0.0020  any2_r50 +0.0102*
+  150         disc_ips50 -0.0010  disc_hit10 -0.0030  disc_r50old +0.0010  disc_bad10 -0.0013  any2_r50 +0.0013
+  400         disc_ips50 +0.0006  disc_hit10 +0.0010  disc_r50old -0.0043  disc_bad10 +0.0013  any2_r50 -0.0010
+  whole lists disc_ips50 +0.0023  disc_hit10 -0.0007  disc_r50old +0.0002  disc_bad10 +0.0007  any2_r50 +0.0016
+
+dn07   discover_novelty_weight 0.7 (1.0): PASS
+  25          disc_ips50 -0.0003  disc_hit10 -0.0007  disc_r50old +0.0025  disc_bad10 +0.0000  any2_r50 +0.0009
+  150         disc_ips50 -0.0004  disc_hit10 -0.0010  disc_r50old +0.0006  disc_bad10 -0.0003  any2_r50 -0.0004
+  400         disc_ips50 -0.0002  disc_hit10 -0.0003  disc_r50old +0.0004  disc_bad10 +0.0003  any2_r50 +0.0007
+  whole lists disc_ips50 -0.0017  disc_hit10 -0.0003  disc_r50old +0.0029  disc_bad10 +0.0003  any2_r50 +0.0003
+
+dn15   discover_novelty_weight 1.5: PASS
+  25          disc_ips50 +0.0033*  disc_hit10 +0.0007  disc_r50old -0.0056  disc_bad10 -0.0007  any2_r50 -0.0011
+  150         disc_ips50 +0.0039*  disc_hit10 +0.0013  disc_r50old +0.0007  disc_bad10 -0.0003  any2_r50 +0.0071*
+  400         disc_ips50 +0.0014  disc_hit10 +0.0023  disc_r50old -0.0002  disc_bad10 +0.0003  any2_r50 +0.0009
+  whole lists disc_ips50 +0.0049*  disc_hit10 -0.0017  disc_r50old +0.0016  disc_bad10 -0.0007  any2_r50 +0.0041
+
+gw5    gems_ranker_weight 0.5 (1.0): PASS
+  25          gems_r50 +0.0047  gems_hit10 -0.0030  gems_r50old -0.0006  gems_bad10 +0.0020  disc_hit10 -0.0003  any_r50 +0.0020
+  150         gems_r50 +0.0179**  gems_hit10 +0.0033*  gems_r50old +0.0052  gems_bad10 -0.0007  disc_hit10 +0.0023*  any_r50 +0.0106*
+  400         gems_r50 +0.0148**  gems_hit10 +0.0013  gems_r50old +0.0010  gems_bad10 -0.0017  disc_hit10 -0.0003  any_r50 +0.0029
+  whole lists gems_r50 +0.0183**  gems_hit10 +0.0003  gems_r50old +0.0030  gems_bad10 +0.0000  disc_hit10 -0.0007  any_r50 +0.0046
+
+gw75   gems_ranker_weight 0.75: PASS
+  25          gems_r50 -0.0003  gems_hit10 -0.0027-  gems_r50old -0.0030  gems_bad10 +0.0010  disc_hit10 -0.0013  any_r50 -0.0000
+  150         gems_r50 +0.0039*  gems_hit10 +0.0017  gems_r50old +0.0018  gems_bad10 +0.0000  disc_hit10 +0.0013  any_r50 +0.0008
+  400         gems_r50 +0.0050*  gems_hit10 +0.0003  gems_r50old +0.0020  gems_bad10 -0.0010  disc_hit10 +0.0010  any_r50 +0.0006
+  whole lists gems_r50 +0.0067**  gems_hit10 +0.0007  gems_r50old +0.0033  gems_bad10 +0.0000  disc_hit10 +0.0003  any_r50 +0.0021
+
+os0    order_ranker_short 0 (40): PASS
+  25          lauc +0.0000  lndcg +0.0011  like50 -0.0004  hit10 -0.0073-  r50 -0.0063  any2_r50 -0.0018
+  150         lauc +0.0008  lndcg +0.0001  like50 +0.0000  hit10 -0.0007  r50 +0.0015  any2_r50 +0.0004
+  400         lauc -0.0003  lndcg -0.0001  like50 +0.0000  hit10 +0.0003  r50 +0.0000  any2_r50 +0.0000
+  whole lists lauc +0.0002  lndcg +0.0000  like50 +0.0000  hit10 +0.0000  r50 +0.0000  any2_r50 +0.0000
+
+ow25   order_ranker_weight 0.25 (0.5): PASS
+  25          lauc +0.0000  lndcg +0.0000  like50 +0.0000  hit10 +0.0000  r50 +0.0000  any2_r50 +0.0000
+  150         lauc +0.0076  lndcg +0.0012  like50 +0.0009  hit10 -0.0080-  r50 -0.0078-  any2_r50 -0.0034
+  400         lauc -0.0057  lndcg -0.0019  like50 +0.0038  hit10 -0.0067-  r50 -0.0090-  any2_r50 -0.0012
+  whole lists lauc +0.0047  lndcg +0.0006  like50 -0.0044  hit10 -0.0030  r50 -0.0047-  any2_r50 +0.0030
+
+mm0    safe_bets_memory_mix 0 (0.5): PASS
+  25          lauc -0.0012  lndcg +0.0004  like50 +0.0004  hit10 +0.0000  r50 -0.0010  any2_r50 -0.0009
+  150         lauc -0.0074  lndcg -0.0040  like50 -0.0023  hit10 -0.0010  r50 +0.0024  any2_r50 +0.0008
+  400         lauc +0.0035  lndcg +0.0008  like50 +0.0022  hit10 -0.0013  r50 +0.0011  any2_r50 -0.0007
+  whole lists lauc +0.0012  lndcg +0.0011  like50 +0.0005  hit10 +0.0010  r50 -0.0000  any2_r50 +0.0033
+
+mm10   safe_bets_memory_mix 1.0: PASS
+  25          lauc +0.0056  lndcg +0.0020  like50 +0.0002  hit10 +0.0007  r50 +0.0000  any2_r50 -0.0001
+  150         lauc -0.0042  lndcg -0.0022  like50 +0.0002  hit10 -0.0017  r50 +0.0016  any2_r50 +0.0023
+  400         lauc +0.0008  lndcg +0.0006  like50 -0.0017  hit10 +0.0010  r50 +0.0018  any2_r50 +0.0014
+  whole lists lauc +0.0076  lndcg +0.0033  like50 +0.0041  hit10 +0.0017*  r50 +0.0021  any2_r50 +0.0012
+
+   Discover's help from Gems in the shown list (discover_gems_every, every run measures 2, 3
+   and 5 beside the setting): every 2 finds less than 3 (Discover recall@50 -.004 to -.008,
+   nominal at 25 / 150 / 400 entries), 5 within noise of 3. Stays 3.
+
+   Reading. Hidden Gems' learned order had been set from a measurement in which it saw today's
+   popularity of titles judged half a year back: with its weight halved the gems list finds
+   more at every size from 150 entries (recall@50 +.018 / +.015 / +.018, past Holm), the
+   older titles and the bad picks unchanged. Discover finds a little more of the lesser-known
+   with more novelty (IPS recall +.003 to +.005 in all four groups, nominal in three); in
+   November above 1 had cost hit@10, here no longer. The rest stays: Discover's learned order
+   (0.5 loses older titles at 25 entries, 1.0 within noise and worse on the reference
+   profile), the short lists' learned order (off: Safe Bets' hit@10 -.007 at 25), Safe Bets'
+   learned order (0.25: hit@10 -.007 to -.008, lauc within noise), the memory mix (0 and 1
+   within noise).
+
+
+4. Levers, round 2 (lev2-*, 2026-12-05; base as in round 1: liked 0.5 / 300, Gems' learned
+   order 1, novelty 1; 300 users a group; the reference profile has no gems in its splits)
+
+gw25   gems_ranker_weight 0.25 (1.0): PASS
+  25          gems_r50 +0.0061  gems_hit10 -0.0030  gems_r50old -0.0018  gems_bad10 +0.0020  any_r50 +0.0021
+  150         gems_r50 +0.0185**  gems_hit10 +0.0050*  gems_r50old +0.0038  gems_bad10 +0.0000  any_r50 +0.0100*
+  400         gems_r50 +0.0189**  gems_hit10 +0.0047  gems_r50old +0.0021  gems_bad10 -0.0017  any_r50 +0.0062
+  whole lists gems_r50 +0.0226**  gems_hit10 +0.0050*  gems_r50old +0.0052  gems_bad10 +0.0007  any_r50 +0.0064
+  reference   gems_r50 +0.0000  gems_hit10 +0.0000  gems_r50old +0.0000  gems_bad10 +0.0000  any_r50 +0.0000
+
+gw0    gems_ranker_weight 0: PASS
+  25          gems_r50 +0.0036  gems_hit10 -0.0030  gems_r50old -0.0044  gems_bad10 +0.0030-  any_r50 +0.0007
+  150         gems_r50 +0.0161**  gems_hit10 +0.0063*  gems_r50old -0.0001  gems_bad10 -0.0007  any_r50 +0.0089*
+  400         gems_r50 +0.0175**  gems_hit10 +0.0063*  gems_r50old +0.0018  gems_bad10 -0.0023*  any_r50 +0.0099
+  whole lists gems_r50 +0.0275**  gems_hit10 +0.0080*  gems_r50old +0.0110  gems_bad10 +0.0010  any_r50 +0.0149*
+  reference   gems_r50 +0.0000  gems_hit10 +0.0000  gems_r50old +0.0000  gems_bad10 +0.0000  any_r50 +0.0000
+
+dn20   discover_novelty_weight 2.0 (1.0): PASS
+  25          disc_ips50 +0.0053**  disc_r50 +0.0033  disc_hit10 +0.0010  disc_r50old -0.0041  disc_bad10 +0.0000  any2_r50 +0.0011
+  150         disc_ips50 +0.0139**  disc_r50 +0.0065  disc_hit10 +0.0027  disc_r50old -0.0087  disc_bad10 -0.0007  any2_r50 +0.0089*
+  400         disc_ips50 +0.0068**  disc_r50 +0.0043*  disc_hit10 +0.0020  disc_r50old -0.0025  disc_bad10 +0.0000  any2_r50 +0.0072
+  whole lists disc_ips50 +0.0115**  disc_r50 +0.0038  disc_hit10 -0.0013  disc_r50old -0.0073  disc_bad10 -0.0007  any2_r50 +0.0049
+  reference   disc_ips50 -0.0312 (0 better / 4 worse)  disc_r50 -0.0432 (0 better / 4 worse)  disc_hit10 -0.0250 (0 better / 2 worse)  disc_r50old -0.0452 (0 better / 4 worse)  disc_bad10 +0.0000  any2_r50 -0.0432 (0 better / 4 worse)
+
+dn25   discover_novelty_weight 2.5: PASS
+  25          disc_ips50 +0.0071*  disc_r50 +0.0015  disc_hit10 +0.0010  disc_r50old -0.0128-  disc_bad10 +0.0007  any2_r50 -0.0005
+  150         disc_ips50 +0.0199**  disc_r50 +0.0077  disc_hit10 +0.0030  disc_r50old -0.0146-  disc_bad10 -0.0003  any2_r50 +0.0134*
+  400         disc_ips50 +0.0107**  disc_r50 +0.0046  disc_hit10 +0.0023  disc_r50old -0.0073  disc_bad10 +0.0000  any2_r50 +0.0143*
+  whole lists disc_ips50 +0.0149**  disc_r50 +0.0042  disc_hit10 -0.0013  disc_r50old -0.0119  disc_bad10 -0.0003  any2_r50 +0.0104
+  reference   disc_ips50 -0.0296 (1 better / 4 worse)  disc_r50 -0.0492 (1 better / 4 worse)  disc_hit10 -0.0375 (0 better / 3 worse)  disc_r50old -0.0508 (1 better / 4 worse)  disc_bad10 +0.0000  any2_r50 -0.0492 (1 better / 4 worse)
+
+   gw5dn15 (0.5 and 1.5 together) moved each tab as gw5 and dn15 did alone: the two do not
+   interact (Gems' order decides which gems Discover's every 3rd slot gets, nothing else).
+
+   Reading. Gems' list finds most without its learned order (recall@50 +.016 / +.018 / +.028
+   from 150 entries, past Holm; hit@10 +.006 to +.008 nominal; at 25 entries its bad picks
+   +.003, nominal, the one cost seen). 0.25 lies between. Discover's novelty past 1 finds more
+   of the lesser-known liked titles in every group (IPS recall past Holm in all four from 2.0),
+   2.5 starts to lose the older liked ones (nominal at 25 / 150). Both alone cost the reference
+   profile's Discover (2.0: recall@50 -.043, 0 better / 4 worse splits).
+
+
+5. Today's changes together (final-*, 2026-12-05): the base as served before (no liked
+   shift, Gems' learned order 1, novelty 1) against liked 0.5 / 300 + Gems' order 0 + novelty
+   2.0 ("new") and the same with novelty 1.5 ("new15"); 300 users a group. Both PASS, no guard
+   INFERIOR (Safe Bets' hit@10 / recall@50 "unclear": -.002 to -.010 / -.009 to -.016).
+
+new    Safe Bets
+  25          lauc +0.0069  lndcg +0.0021  like50 +0.0170  sbrho20 +0.2010*  hit10 -0.0030  r50 -0.0093-  r50old -0.0149-
+  150         lauc +0.0195*  lndcg +0.0101*  like50 +0.0262*  sbrho20 +0.1878*  hit10 -0.0023  r50 -0.0102-  r50old -0.0138-
+  400         lauc +0.0339**  lndcg +0.0143**  like50 +0.0352*  sbrho20 +0.1914*  hit10 -0.0093-  r50 -0.0155-  r50old -0.0155-
+  whole lists lauc +0.0245*  lndcg +0.0104*  like50 +0.0204*  sbrho20 +0.2144*  hit10 -0.0103-  r50 -0.0122-  r50old -0.0120
+  reference   lauc +0.0165 (6 better / 1 worse)  lndcg +0.0057 (7 better / 1 worse)  like50 +0.0212 (5 better / 3 worse)  sbrho20 +0.1870 (7 better / 1 worse)  hit10 -0.0750 (0 better / 5 worse)  r50 -0.0963 (0 better / 7 worse)  r50old -0.1037 (0 better / 7 worse)
+
+new    Discover
+  25          disc_ips50 +0.0102*  disc_r50 +0.0058  disc_hit10 +0.0027  disc_r50old +0.0034  disc_like50 +0.0148
+  150         disc_ips50 +0.0263**  disc_r50 +0.0151*  disc_hit10 +0.0080**  disc_r50old +0.0025  disc_like50 +0.0216
+  400         disc_ips50 +0.0132*  disc_r50 +0.0142*  disc_hit10 +0.0063*  disc_r50old +0.0123*  disc_like50 +0.0159
+  whole lists disc_ips50 +0.0153*  disc_r50 +0.0104*  disc_hit10 +0.0043  disc_r50old +0.0083  disc_like50 +0.0410
+  reference   disc_ips50 +0.0150 (3 better / 3 worse)  disc_r50 +0.0024 (3 better / 3 worse)  disc_hit10 +0.0125 (1 better / 0 worse)  disc_r50old +0.0033 (3 better / 3 worse)  disc_like50 -0.0167 (2 better / 3 worse)
+
+new    Gems
+  25          gems_r50 +0.0036  gems_hit10 -0.0030  gems_bad10 +0.0030-
+  150         gems_r50 +0.0161**  gems_hit10 +0.0063*  gems_bad10 -0.0007
+  400         gems_r50 +0.0175**  gems_hit10 +0.0063*  gems_bad10 -0.0023*
+  whole lists gems_r50 +0.0275**  gems_hit10 +0.0080*  gems_bad10 +0.0010
+  reference   gems_r50 +0.0000  gems_hit10 +0.0000  gems_bad10 +0.0000
+
+new15  Safe Bets
+  25          lauc +0.0069  lndcg +0.0021  like50 +0.0170  sbrho20 +0.2010*  hit10 -0.0030  r50 -0.0093-  r50old -0.0149-
+  150         lauc +0.0195*  lndcg +0.0101*  like50 +0.0262*  sbrho20 +0.1878*  hit10 -0.0023  r50 -0.0102-  r50old -0.0138-
+  400         lauc +0.0339**  lndcg +0.0143**  like50 +0.0352*  sbrho20 +0.1914*  hit10 -0.0093-  r50 -0.0155-  r50old -0.0155-
+  whole lists lauc +0.0245*  lndcg +0.0104*  like50 +0.0204*  sbrho20 +0.2144*  hit10 -0.0103-  r50 -0.0122-  r50old -0.0120
+  reference   lauc +0.0165 (6 better / 1 worse)  lndcg +0.0057 (7 better / 1 worse)  like50 +0.0212 (5 better / 3 worse)  sbrho20 +0.1870 (7 better / 1 worse)  hit10 -0.0750 (0 better / 5 worse)  r50 -0.0963 (0 better / 7 worse)  r50old -0.1037 (0 better / 7 worse)
+
+new15  Discover
+  25          disc_ips50 +0.0090*  disc_r50 +0.0045  disc_hit10 +0.0023  disc_r50old +0.0034  disc_like50 +0.0143
+  150         disc_ips50 +0.0206**  disc_r50 +0.0137*  disc_hit10 +0.0063*  disc_r50old +0.0094  disc_like50 +0.0284
+  400         disc_ips50 +0.0087  disc_r50 +0.0123*  disc_hit10 +0.0063*  disc_r50old +0.0151*  disc_like50 +0.0449
+  whole lists disc_ips50 +0.0093  disc_r50 +0.0098*  disc_hit10 +0.0037  disc_r50old +0.0176*  disc_like50 +0.0404
+  reference   disc_ips50 +0.0378 (3 better / 2 worse)  disc_r50 +0.0329 (3 better / 1 worse)  disc_hit10 +0.0250 (2 better / 0 worse)  disc_r50old +0.0347 (3 better / 1 worse)  disc_like50 +0.0857 (4 better / 2 worse)
+
+new15  Gems
+  25          gems_r50 +0.0036  gems_hit10 -0.0030  gems_bad10 +0.0030-
+  150         gems_r50 +0.0161**  gems_hit10 +0.0063*  gems_bad10 -0.0007
+  400         gems_r50 +0.0175**  gems_hit10 +0.0063*  gems_bad10 -0.0023*
+  whole lists gems_r50 +0.0275**  gems_hit10 +0.0080*  gems_bad10 +0.0010
+  reference   gems_r50 +0.0000  gems_hit10 +0.0000  gems_bad10 +0.0000
+
+   Reading. Safe Bets as in section 2 (it does not see the other two). Discover finds more in
+   every group with either value; 2.0 more of the lesser-known (IPS recall +.010 / +.026 /
+   +.013 / +.015 against +.009 / +.021 / +.009 / +.009), 1.5 more of the older liked titles
+   (+.015 / +.018 at 400 / whole against +.012 / +.008). On the reference profile, which round 2
+   saw losing under 2.0, the combination with Gems' order at 0 is neutral at 2.0 (recall@50
+   +.002, 3 better / 3 worse) and better at 1.5 (+.033, 3 / 1), one profile, 8 splits.
+   Taken: 2.0 (Discover's aim is the find; the population says 2.0), Gems' order 0. None of the
+   three settings is in the rankers' fingerprint (ltr.FINGERPRINT_SETTINGS), so no ranker
+   needs training again; Gems' stored ranker is simply not read (weight 0).
+
+
+6. The new baseline (2026-12-05, 17:05-17:14, the testing copy; `--freeze --whole 300
+   --save-baseline`, the deployed settings as compose defaults): 162,457 per-user values, all
+   equal to section 5's "new" arm. Against the old baseline (2026-11-14) it FAILs on any2_r50
+   (-.023 to -.063, INFERIOR in all four groups) - and so does the old setting itself, run
+   today (final-base: any2_r50 -.029 / -.034 / -.065 / -.057, Discover recall@50 -.020 to -.044,
+   Gems' -.029 to -.082, Safe Bets' -.005 to -.010). The old baseline is not comparable: its
+   learned orders read today's popularity (section 0), and the population model and the
+   sampled groups have been refitted since (pop 6a7003211fa8 -> 748144305985, groupings
+   604699d0 -> dcdbd7a2). That the loss sits in the two tabs whose orders lean on popularity
+   points to the leak; the two causes are not separated here. Measure against the new one.

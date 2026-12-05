@@ -50,6 +50,8 @@ class Candidate:
     bonus: float = 0.0           # extra ordering term (Safe Bets' long-memory mix + pop_bonus)
     pop_bonus: float = 0.0       # the popularity prior's part of `bonus`
     risk: float = 0.0            # the disagreement penalty's part of `bonus` (>= 0, subtracted)
+    learned: float = 0.0         # the learned order's part of `bonus` (recsys/ltr.py)
+    liked: float = 0.0           # Safe Bets' shift toward the prediction's part (liked_shift)
     row: dict = field(repr=False, default_factory=dict)
     reasons: list[dict] = field(default_factory=list)
 
@@ -153,7 +155,8 @@ def score_candidates(user_id: int | None, model: Model, rows: list[dict],
                      long_model=None, mix: float = 0.0,
                      pop_prior: float = 0.0,
                      learned: RankContext | None = None,
-                     risk_scale: float = 1.0) -> list[Candidate]:
+                     risk_scale: float = 1.0, liked: float = 0.0,
+                     liked_pool: int = 0) -> list[Candidate]:
     """Predict for every eligible candidate, then keep the best `shortlist`.
 
     Scoring happens in two passes so that nothing is fetched speculatively:
@@ -170,7 +173,7 @@ def score_candidates(user_id: int | None, model: Model, rows: list[dict],
     from .recsys.scorer import HybridScorer
     if isinstance(model, HybridScorer):
         return _score_hybrid(model, rows, n, enrich, long_model, mix, pop_prior, user_id,
-                             learned, risk_scale)
+                             learned, risk_scale, liked, liked_pool)
     if user_id is None:
         raise ValueError("the legacy per-user model scores a stored user only")
 
@@ -267,19 +270,23 @@ class OrderTerms:
     key: np.ndarray            # shown + rel + mix + pop - risk + ltr; -inf where not ok
     lam: float                 # the personal share the dials used
     ltr: np.ndarray | None = None   # learned-order shift (recsys/ltr.py), when on
+    liked: np.ndarray | None = None  # Safe Bets' shift toward the prediction (liked_shift)
 
 
 def order_terms(model, rows: list[dict], long_model=None, mix: float = 0.0,
                 pop_prior: float = 0.0, user_id: int | None = None,
                 learned: RankContext | None = None,
-                familiar: set[str] | None = None, risk_scale: float = 1.0) -> OrderTerms:
+                familiar: set[str] | None = None, risk_scale: float = 1.0,
+                liked: float = 0.0, liked_pool: int = 0) -> OrderTerms:
     """The order key of a tab and every term in it, for the whole pool in one
     vectorised pass. _score_hybrid ranks by it; diagnostics (experiments/
     bench_misses.py) read the terms to tell why a title placed where it did.
     `learned` mixes in the learned order (Safe Bets, recsys/ltr.py);
     `familiar` stands in for the user's genres when there is no stored user;
     `risk_scale` is the risk term's share of the key (Safe Bets'
-    safe_bets_key_risk - the learned order reads the parts either way)."""
+    safe_bets_key_risk - the learned order reads the parts either way);
+    `liked` / `liked_pool` reorder the key's first titles toward the
+    prediction (liked_shift; Safe Bets, serving only - no ranker trains on it)."""
     ids = [r["mal_id"] for r in rows]
     raw = model.predict_ids(ids)
     ok = ~np.isnan(raw)
@@ -320,24 +327,72 @@ def order_terms(model, rows: list[dict], long_model=None, mix: float = 0.0,
         from .recsys.service import item_store
         shift = learned_shift(model, t, ids, learned, item_store())
         t.ltr, t.key = shift, key + shift
+    if liked > 0 and liked_pool > 0:
+        t.liked = liked_shift(t, liked, liked_pool)
+        t.key = t.key + t.liked
     return t
+
+
+def _z(v: np.ndarray) -> np.ndarray:
+    sd = float(np.std(v))
+    return (v - np.mean(v)) / sd if sd > 1e-9 else np.zeros_like(v)
+
+
+def liked_shift(t: OrderTerms, weight: float, pool: int) -> np.ndarray:
+    """What to add to the key so its first `pool` titles are ordered by
+    mean + sd * ((1 - weight) z(key) + weight z(prediction)), on the key's own
+    scale, and everything below them after them, in its old order.
+
+    The key and its learned order answer "what will this user begin"; the
+    prediction answers "would they like it once watched", and among the
+    titles they went on to rate it tells liked from not liked far better
+    (AUC .745-.80 against the learned order's .64-.67, results_objective_
+    2026-11-12). So the key picks the titles a user is likely to start and
+    the prediction orders them: Safe Bets for what they will like
+    (config.safe_bets_liked)."""
+    shift = np.zeros(len(t.key))
+    order = [k for k in np.argsort(-t.key, kind="stable") if t.ok[k]][:pool]
+    if len(order) < 3:
+        return shift
+    key = t.key[order]
+    mixed = (float(np.mean(key)) + float(np.std(key))
+             * ((1 - weight) * _z(key) + weight * _z(t.shown[order])))
+    shift[order] = mixed - key
+    rest = t.ok.copy()
+    rest[order] = False
+    if rest.any():
+        gap = float(mixed.min()) - 1e-3 - float(t.key[rest].max())
+        if gap < 0:
+            shift[rest] = gap
+    return shift
+
+
+def liked_key(surface: str) -> dict:
+    """score_candidates' liked / liked_pool for `surface` (only Safe Bets has
+    them, config.safe_bets_liked; empty when off)."""
+    cfg = settings()
+    if surface == "safe_bets" and cfg.safe_bets_liked > 0:
+        return {"liked": cfg.safe_bets_liked, "liked_pool": cfg.safe_bets_liked_pool}
+    return {}
 
 
 def _score_hybrid(model, rows: list[dict], n: int, enrich: bool,
                   long_model=None, mix: float = 0.0, pop_prior: float = 0.0,
                   user_id: int | None = None,
                   learned: RankContext | None = None,
-                  risk_scale: float = 1.0) -> list[Candidate]:
+                  risk_scale: float = 1.0, liked: float = 0.0,
+                  liked_pool: int = 0) -> list[Candidate]:
     """The whole eligible pool is scored in one vectorised pass; the item
     store already holds every candidate's features, so nothing is fetched
     except AniList data for the rare shortlisted title that still lacks it."""
     t = order_terms(model, rows, long_model, mix, pop_prior, user_id, learned,
-                    risk_scale=risk_scale)
+                    risk_scale=risk_scale, liked=liked, liked_pool=liked_pool)
     raw, ok, z, rel, key = t.raw, t.ok, t.z, t.rel, t.key
     pop_part, risk, lam = t.pop, t.risk, t.lam
     # the learned shift rides in the bonus, so rerank and a filtered read
     # (predicted + relevance + bonus) keep the same order
-    bonus = t.mix + t.pop - t.risk + (t.ltr if t.ltr is not None else 0.0)
+    bonus = (t.mix + t.pop - t.risk + (t.ltr if t.ltr is not None else 0.0)
+             + (t.liked if t.liked is not None else 0.0))
     order = [k for k in np.argsort(-key) if ok[k]][:n]
     top = [rows[k] for k in order]
     if enrich:
@@ -359,6 +414,8 @@ def _score_hybrid(model, rows: list[dict], n: int, enrich: bool,
             row=feats.get(r["mal_id"], {}), relevance=float(rel[k]),
             relevance_z=float(z[k]), personal_share=lam, bonus=float(bonus[k]),
             pop_bonus=float(pop_part[k]), risk=float(risk[k]),
+            learned=float(t.ltr[k]) if t.ltr is not None else 0.0,
+            liked=float(t.liked[k]) if t.liked is not None else 0.0,
         ))
     return cands
 
@@ -534,7 +591,8 @@ def explain(user_id: int, cand: Candidate, user_mean: float) -> list[dict]:
         reasons.append({"kind": "tags", "tags": tags})
     if cand.row.get("franchise_known"):
         reasons.append({"kind": "same_franchise"})
-    if cand.novelty > 0.85:
+    from .recsys.popularity import deep_cut_ids
+    if cand.mal_id in deep_cut_ids():
         reasons.append({"kind": "deep_cut"})
     return reasons
 

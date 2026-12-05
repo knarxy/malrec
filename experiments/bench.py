@@ -55,6 +55,12 @@ Metrics, per user (paired between runs):
   like50       of the top 50 titles the user went on to rate or drop, the
                share they liked: how often a pick lands once it is watched,
                which recall cannot tell from how often it is watched at all
+  lauc / lndcg Safe Bets' order among the candidates the user went on to
+               rate or drop: the chance a liked one stands before one not
+               liked, and the nDCG of that condensed list (liked_order) -
+               whether the tab's order follows what they will like
+  sbrho20      rank correlation of Safe Bets' first 20 with the scores on
+               their cards (described)
   r50new / r50old
                r50 for the liked titles at most a year old at the cutoff and
                for the older ones (described: recall alone rewards a list
@@ -96,19 +102,37 @@ on its IPS recall instead of its plain recall (2026-11-06): it is the tab
 for what a user would like but not come across on their own, and plain
 recall counts a hit on the season's most popular show like a find.
 
+Since 2026-12-05 each tab is gated by what it is for (the owner: Safe Bets
+by "liked", Discover by "found"): Safe Bets by lauc / lndcg / bad10, its
+finding (hit10, r50, r50old) and the two shown tabs' together (any2_r50) as
+non-inferiority GUARDS - a change clearly below -margin * base (the upper
+end of its 2-se interval under it) fails the run. Discover and Hidden Gems
+are gated as before.
+
   python -m experiments.bench --snapshot        freeze the data (once)
   python -m experiments.bench                   run, compare with baseline.json
   python -m experiments.bench --save-baseline   run and make it the baseline
   python -m experiments.bench --freeze          the live tables as the first frozen
                                                 run read them (an experiment's arms)
+  python -m experiments.bench --freeze --tag x- --arm a:safe_bets_liked=1 --arm ...
+                                                serving-only arms from the same fits,
+                                                bench/x-<arm>.json each (ARMS)
+
+Where a run's time goes (2026-12-05, 40 users a group, sampled across the
+workers): two thirds in the user models' fits (fit_user; half of it
+model.choose_alpha's Cholesky factorisations - LAPACK - and the numpy around
+them), 29 % in building the three tabs, the rest in Up Next and the
+metrics. An arm costs the tab builds only.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import hashlib
 import itertools
 import json
+import os
 import pickle
 import resource
 import sys
@@ -147,8 +171,20 @@ STATUS = ("watching", "completed", "on_hold", "dropped", "plan_to_watch")
 # - and since 2026-11-06 Discover by its purpose: the liked titles it finds
 # weighted by how few lists they are on (disc_ips50), not plain recall,
 # which rewards a list for drifting to the popular titles Safe Bets is for
-PRIMARY = ("rho", "r50", "hit10", "bad10", "disc_ips50", "disc_hit10", "gems_r50", "gems_hit10",
-           "r50old", "disc_r50old", "gems_r50old")
+# - and since 2026-12-05 each tab by what it is for (the owner: Safe Bets by
+# "liked", Discover by "found"): Safe Bets by how its order lands among the
+# titles the user went on to rate or drop (lauc, lndcg) and its misses
+# (bad10); its finding (hit10, r50, r50old) and the two shown tabs' together
+# (any2_r50) are guards, allowed to give up at most GUARDS' share of the base
+PRIMARY = ("rho", "lauc", "lndcg", "bad10", "disc_ips50", "disc_hit10", "gems_r50",
+           "gems_hit10", "disc_r50old", "gems_r50old")
+# Non-inferiority (per sampled group, and on whole lists): the change may not
+# be clearly below -margin * base - upper end of its 2-se interval under it,
+# "INFERIOR", fails the run; "within" when the lower end is above it,
+# "unclear" otherwise. Safe Bets may find a tenth less once Discover is the
+# tab for finding; the shown tabs together hardly less.
+GUARDS = {"hit10": 0.10, "r50": 0.10, "r50old": 0.10, "any2_r50": 0.03}
+OBJECTIVE = "safe_bets liked, discover found (2026-12-05)"
 ALPHA = 0.05
 # Candidates and the likes to find are the titles that had begun airing by a
 # user's cutoff, as a tab could only show those then (since 2026-11-07; before,
@@ -170,7 +206,8 @@ ASOF: dt.datetime | None = None     # the global cutoff it gives (run)
 WHOLE_USERS = 0
 WHOLE_MIN = 60
 WHOLE = "whole lists"
-HIGHER = {"rho": True, "rmse": False, "r50": True, "ips50": True, "hit10": True,
+HIGHER = {"rho": True, "rmse": False, "lauc": True, "lndcg": True, "sbrho20": True,
+          "r50": True, "ips50": True, "hit10": True,
           "bad10": False, "agegap": False, "disc_r50": True, "disc_ips50": True,
           "disc_hit10": True, "disc_bad10": False, "disc_agegap": False, "gems_r50": True,
           "gems_ips50": True, "gems_hit10": True, "gems_bad10": False, "gems_agegap": False,
@@ -462,6 +499,8 @@ def profile_of(listed: dict[int, float], store) -> dict[str, float]:
 
 # set by run(): the learned order of each tab switched on (ltr.SURFACES)
 RANKERS: dict[str, ltr.OrderRanker] = {}
+# what this process trained with LightGBM (run() starts afresh after it)
+TRAINED: list[str] = []
 # set by run(): per title, the share of fit lists it is on (+1 / +2), for
 # IPS recall - a hit on a title everyone watches says little, so each liked
 # title counts 1 / propensity and following popularity alone does not score
@@ -520,6 +559,7 @@ def order_rankers(entries, store, pop, stacker, B, tabs: dict, relations=None
     for tab, r in trained.items():
         ranker_path(tabs[tab][0], tab).write_bytes(r.dumps())
         out[tab], how[tab] = r, "trained"
+        TRAINED.append(tab)
     for old in sorted(DATA.glob("ltr-*.pkl"), key=lambda f: f.stat().st_mtime)[:-15]:
         old.unlink()
     return out, how
@@ -582,7 +622,8 @@ def ranked(scorer, rows, li, familiar, store, surface: str = "safe_bets",
     rank.familiar_genres = lambda _uid: familiar
     try:
         pool = rank.score_candidates(None, scorer, rows, enrich=False, long_model=long_model,
-                                     mix=mix, learned=learned, **ltr.surface_key(surface))
+                                     mix=mix, learned=learned, **ltr.surface_key(surface),
+                                     **rank.liked_key(surface))
     finally:
         rank.familiar_genres = real
     floor = CFG.safe_bets_floor
@@ -732,6 +773,58 @@ def list_metrics(top: list[int], liked: set[int], disliked: set[int], prefix: st
     return out
 
 
+def liked_order(top: list, pool: list, eligible: set[int], liked: set[int],
+                judged: set[int], prefix: str = "") -> dict:
+    """Safe Bets by "liked" (owner, 2026-12-05): of the tab's candidates the
+    user went on to rate or drop (`judged`), are the liked ones first? The
+    tab's order is its list (`top`, Candidates), then the rest of its scored
+    pool, then every other candidate, tied last.
+
+      lauc    the chance a liked title stands before a judged one not liked
+              (ties a half): the order as a whole
+      lndcg   nDCG of the judged titles alone, in that order (a condensed
+              list: the unjudged left out), a liked one gain 1: the top
+      sbrho20 rank correlation of the list's first 20 with the score their
+              cards show: 1 when it reads top-down by the number
+              (described)
+
+    Only users with a liked and a not-liked title among their judged ones
+    count for the first two; the list's other metrics (hit10, r50) say how
+    many of its titles get watched at all, these how they land once they do."""
+    out: dict = {}
+    if len(top) >= 20:
+        shown = np.array([c.shown if c.shown is not None else c.predicted for c in top[:20]])
+        if shown.std() > 1e-9:
+            out[f"{prefix}sbrho20"] = float(spearman(-np.arange(20.0), shown))
+    pos: dict[int, int] = {}
+    for c in list(top) + list(pool):
+        pos.setdefault(c.mal_id, len(pos))
+    last = len(pos)
+    J = [x for x in judged if x in eligible or x in pos]
+    good = [x for x in J if x in liked]
+    if not good or len(good) == len(J):
+        return out
+    p = np.array([pos.get(x, last) for x in J], dtype=float)
+    g = np.array([x in liked for x in J])
+    pl, pn = p[g], p[~g]
+    out[f"{prefix}lauc"] = float(((pl[:, None] < pn[None, :]).sum()
+                                  + 0.5 * (pl[:, None] == pn[None, :]).sum())
+                                 / (len(pl) * len(pn)))
+    # the condensed list: tied titles share their places' mean discount
+    disc = 1.0 / np.log2(np.arange(len(J)) + 2.0)
+    o = np.argsort(p, kind="stable")
+    ps, gs = p[o], g[o].astype(float)
+    dcg, k = 0.0, 0
+    while k < len(ps):
+        e = k
+        while e < len(ps) and ps[e] == ps[k]:
+            e += 1
+        dcg += gs[k:e].sum() * disc[k:e].mean()
+        k = e
+    out[f"{prefix}lndcg"] = float(dcg / disc[:len(good)].sum())
+    return out
+
+
 # Up Next and Side Stories (surfaces._continuations), offline: the order as
 # served and the others measured beside it, each the prefix of its metrics
 def continuation_relations() -> list[tuple[int, int, str]]:
@@ -832,6 +925,7 @@ def next_order_ranker(past, store, pop, stacker, B, pairs, chain, deltas, cutoff
     for k, r in out.items():
         print(f"  Up Next's learned order ({k}): {r.meta}", flush=True)
     path.write_bytes(pickle.dumps(out))
+    TRAINED.append("next_up")
     return out
 
 
@@ -959,6 +1053,13 @@ def setup(t0: float | None = None) -> SimpleNamespace:
     if ASOF is not None:
         past = entries.before(ASOF.timestamp())
         as_of_popularity(store, entries, ASOF)
+    # rank.order_terms reads the learned order's item columns through
+    # service.item_store(): pinned to this store (never reloaded). Before
+    # 2026-12-05 it loaded the live catalogue there, so the learned orders,
+    # trained on this store, were read with the scorers, popularity and MAL
+    # mean of the day of the run - months past the cutoff
+    from malrec.recsys import service
+    service._cache.update(store=store, store_at=float("inf"))
     rng = np.random.default_rng(SEED)
     users = entries.users_with_scored(15)
     rng.shuffle(users)
@@ -1027,18 +1128,90 @@ def setup(t0: float | None = None) -> SimpleNamespace:
     return SimpleNamespace(**{k: found[k] for k in SETUP})
 
 
+# ------------------------------------------------------------------ arms --
+# Several serving settings in one run (--arm NAME:key=value,...): each user's
+# models are fitted once and every arm builds the tabs from them, so an arm
+# costs its tab builds, not the fits (2026-12-05: seven runs of an hour each
+# fitted the same models seven times). Only settings read while the tabs are
+# built: one the learned orders were trained under (ltr.FINGERPRINT_SETTINGS)
+# or one setup() reads needs a run of its own. The first arm, "base", is the
+# run as configured - the numbers a run without arms gives, to the bit.
+ARM_SETTINGS = ("safe_bets_liked", "safe_bets_liked_pool", "order_ranker_weight",
+                "order_ranker_short", "discover_ranker_weight", "gems_ranker_weight",
+                "discover_novelty_weight", "gems_novelty_weight", "safe_bets_memory_mix",
+                "safe_bets_memory_cap")
+ARMS: list[tuple[str, dict]] = [("base", {})]
+
+
+def parse_arm(spec: str) -> tuple[str, dict]:
+    name, _, body = spec.partition(":")
+    if not name or not body or name == "base":
+        raise SystemExit(f"--arm {spec!r}: NAME:key=value[,key=value], NAME not 'base'")
+    over = {}
+    for kv in body.split(","):
+        k, _, v = kv.partition("=")
+        k = k.strip().lower()
+        if k not in ARM_SETTINGS:
+            raise SystemExit(f"--arm {name}: {k!r} is none of {', '.join(ARM_SETTINGS)}")
+        over[k] = type(getattr(CFG, k))(v.strip())
+    return name, over
+
+
+def check_arms() -> None:
+    """Every arm's learned orders are loaded: setup() loads a tab's only
+    when its weight is above 0 as configured; and Safe Bets' long-memory
+    model is fitted only when its mix is."""
+    for name, over in ARMS:
+        if over.get("safe_bets_memory_mix", 0) > 0 and CFG.safe_bets_memory_mix <= 0:
+            raise SystemExit(f"arm {name}: safe_bets_memory_mix > 0 needs the long-memory"
+                             " model, which a run with it 0 does not fit")
+        for tab, setting in ltr.SURFACES.items():
+            if over.get(setting, 0) > 0 and tab not in RANKERS:
+                raise SystemExit(f"arm {name}: {setting} > 0 needs {tab}'s learned order,"
+                                 f" which a run with {setting} = 0 does not load")
+
+
+@contextlib.contextmanager
+def arm_settings(over: dict):
+    """The arm's settings while it builds the tabs, the configured ones
+    after. A learned order whose weight the arm sets to 0 is left out, as
+    setup() leaves it out, not merely weighted 0."""
+    old = {k: getattr(CFG, k) for k in over}
+    hidden = {tab: RANKERS.pop(tab) for tab, setting in ltr.SURFACES.items()
+              if over.get(setting) == 0 and tab in RANKERS}
+    try:
+        for k, v in over.items():
+            setattr(CFG, k, v)
+        yield
+    finally:
+        for k, v in old.items():
+            setattr(CFG, k, v)
+        RANKERS.update(hidden)
+
+
 def _evaluate(evaluate, args):
     """run()'s evaluate(*args) on a worker (recsys/parallel.py)."""
     return evaluate(*args)
 
 
-def run(max_eval: int) -> dict:
+def run(max_eval: int) -> dict[str, dict]:
+    """{arm: its results} (ARMS; only "base" without --arm)."""
     t0 = time.time()
     s = setup(t0)
+    if TRAINED and not os.environ.get("BENCH_RESTARTED"):
+        # LightGBM trained here with an OpenMP team; a worker forked from this
+        # process hangs in its first OpenMP region (2026-12-05: in
+        # Booster.model_from_string, the run idle until stopped). Everything
+        # is cached now: the same run from a fresh process, which loads it
+        print(f"  trained {', '.join(TRAINED)}: the run starts afresh", flush=True)
+        os.environ["BENCH_RESTARTED"] = "1"
+        os.execv(sys.executable, [sys.executable, "-u", "-m", "experiments.bench", *sys.argv[1:]])
+    check_arms()
     (entries, static, store, _derived, _past, _users, _A, _B, C, pop, stacker, _how, pool_all,
      gems_all, rel, sequels, retells, reach, _main, un_pairs, ss_pairs, follows, cont_chain,
      deltas) = (getattr(s, k) for k in SETUP)
     out = {"snapshot": static["created"], "pop": code_hash(), "groups": {},
+           "objective": OBJECTIVE,
            "aired_only": AIRED_ONLY, "asof": ASOF.date().isoformat() if ASOF else None,
            "backlog_day": BACKLOG_EVAL if ASOF else None,
            "order_ranker_weight": CFG.order_ranker_weight,
@@ -1051,8 +1224,18 @@ def run(max_eval: int) -> dict:
                "discover_ranker_weight", "gems_ranker_weight", "age_calibration",
                "calibration_block", "series_weight_power", "gems_popularity",
                "gems_skip_safe_bets", "discover_gems_every", "discover_novelty_weight",
-               "next_up_order", "side_stories_order", "known_penalty")},
+               "next_up_order", "side_stories_order", "known_penalty",
+               "safe_bets_liked", "safe_bets_liked_pool")},
            "groupings": GROUPS}
+    outs = {}
+    for name, over in ARMS:
+        o = json.loads(json.dumps(out, default=str))
+        o["groups"] = {}
+        o["settings"] |= {k: v for k, v in over.items() if k in o["settings"]}
+        if "order_ranker_weight" in over:
+            o["order_ranker_weight"] = over["order_ranker_weight"]
+        o["arm"] = {"name": name, "settings": over}
+        outs[name] = o
 
     def genres(ids):
         return {g for m in ids for g in ((store.rows.get(m) or {}).get("mal_genres") or [])}
@@ -1061,11 +1244,12 @@ def run(max_eval: int) -> dict:
                  began=frozenset(), planned=frozenset()):
         """Safe Bets, Discover and Hidden Gems for one user, and Up Next and
         Side Stories (`began`: what they started after the cutoff; `planned`:
-        what they put on Plan to Watch after it); their metrics and the Safe
-        Bets top 20."""
+        what they put on Plan to Watch after it): {arm: (its metrics, its Safe
+        Bets top 20)} from one fit of the user's models (ARMS); None for a
+        user with too few ratings."""
         sc, im, li = examples(hist, cutoff)
         if len(sc) < 5:
-            return None, None
+            return None
         fam = genres(e["mal_id"] for e in hist)
         scorer = make_scorer(pop, stacker, store, sc, im, li, cal)
         long_model = None
@@ -1083,82 +1267,9 @@ def run(max_eval: int) -> dict:
                     if later(store, m, cutoff.date())}
             skip = skip | late
             liked, disliked, planned = liked - late, disliked - late, planned - late
-        rows = [row_of(store, m) for m in pool_all if m not in skip]
-        sb_pool, sb = ranked(scorer, rows, li, fam, store, history=hist,
-                             long_model=long_model, cutoff=cutoff)
-        top = [c.mal_id for c in sb]
-        disc_pool, disc = ranked(scorer, rows, li, fam, store, "discover", taken=set(top),
-                                 history=hist, cutoff=cutoff)
-        gems_rows = [row_of(store, m) for m in gems_all if m not in skip]
-        gems_pool, gems = ranked(scorer, gems_rows, li, fam, store, "hidden_gems",
-                                 history=hist, cutoff=cutoff,
-                                 taken=set(top[:CFG.gems_skip_safe_bets]))
-        gem_ids = [c.mal_id for c in gems]
-        # Discover as shown: with config.discover_gems_every every Nth slot
-        # from Hidden Gems' list (surfaces.interleave), which is then no tab
-        plain = [c.mal_id for c in disc]
-        every = CFG.discover_gems_every
-        shown = interleave(plain, gem_ids, set(top), every) if every > 0 else plain
-        # measured against the whole history before the cutoff, not the
-        # budget's sample: the habit, not what the model happened to see
-        ages = rank.age_mix(full_hist, year_of(store), cutoff.year)
-        m = user_metrics(scorer, top, items, truth, liked, disliked)
-        sb_ok = {r["mal_id"] for r in rows}
-        gems_ok = {r["mal_id"] for r in gems_rows if gem(store.rows[r["mal_id"]])}
-        for prefix, scored, ok in (("", sb_pool, sb_ok), ("disc_", disc_pool, sb_ok - set(top)),
-                                   ("gems_", gems_pool, gems_ok)):
-            m |= headroom(scored, ok, liked, prefix)
-        m |= age_metrics(top, ages) | repeats(top, store)
-        m |= list_metrics(shown, liked, disliked, "disc_")
-        m |= age_metrics(shown, ages, "disc_")
-        m |= repeats(shown, store, "disc_")
-        m |= list_metrics([c.mal_id for c in gems], liked, disliked, "gems_")
-        m |= age_metrics([c.mal_id for c in gems], ages, "gems_")
-        m |= repeats([c.mal_id for c in gems], store, "gems_")
-        # the lesser-known liked titles each list finds in its first 20, by
-        # MAL's raw rank and by the age-fair one - fixed definitions, whatever
-        # the pool rule
-        tails = {"r": {x for x in liked if (store.rows[x].get("mal_popularity") or 99999)
-                       > popularity.GEMS_FROM},
-                 "g": {x for x in liked if GEM_RANKS.get(x, 99999) > popularity.GEMS_FROM}}
-        lists = {"": top, "disc_": shown, "gems_": gem_ids}
-        # one Discover tab with every Nth slot a gem, in place of two tabs:
-        # every arm measures each N, so it compares paired with plain Discover
-        for n in DMIX_EVERY:
-            lists[f"dmix{n}_"] = mixed = interleave(plain, gem_ids, set(top), n)
-            m |= list_metrics(mixed, liked, disliked, f"dmix{n}_")
-            m |= age_metrics(mixed, ages, f"dmix{n}_")
-        for prefix, ids in lists.items():
-            for k, t in tails.items():
-                if t:
-                    m[f"{prefix}tl20{k}"] = len(set(ids[:20]) & t) / len(t)
-        m["gems_sb20"] = len(set(gem_ids[:20]) & set(top[:20])) / 20
-        for prefix in ("", "disc_", "gems_"):
-            m |= age_recall(lists[prefix], liked, store, cutoff.year, prefix)
-        # the three tabs' first 50 together: a title moving from one tab to
-        # another leaves this unchanged, so it tells a shift between tabs
-        # from a gain (2026-11-07: Safe Bets' learned order trained within
-        # age groups took Discover's older hits and left it its new ones)
-        union = list(dict.fromkeys(top[:50] + lists["disc_"][:50] + gem_ids[:50]))
-        if liked:
-            m["any_r50"] = len(set(union) & liked) / len(liked)
-            # Safe Bets' and Discover's alone: the two tabs left once Hidden
-            # Gems is part of Discover (config.discover_gems_every)
-            m["any2_r50"] = len(set(top[:50] + lists["disc_"][:50]) & liked) / len(liked)
-        m |= age_recall(union, liked, store, cutoff.year, "any_", n=len(union))
-        # what the user went on to put on Plan to Watch (described): a title
-        # they had not decided on at the cutoff and then wanted - the app's
-        # "queued", its most frequent reaction - whatever became of it later
-        if len(planned) >= 2:
-            for prefix in ("", "disc_", "gems_"):
-                m[f"{prefix}q50"] = len(set(lists[prefix][:50]) & planned) / len(planned)
-            m["any_q50"] = len(set(union) & planned) / len(planned)
-        past = past_season(store, liked, cutoff.date())
-        for prefix in ("", "disc_", "gems_"):
-            m |= past_metrics(lists[prefix], past, prefix)
-        if len(past) >= 3:
-            m["any_r50p"] = len(set(union) & past) / len(past)
-        # Up Next and Side Stories, from the whole list before the cutoff
+        # Up Next and Side Stories, from the whole list before the cutoff: no
+        # arm setting reaches them, so once for every arm
+        m: dict = {}
         for prefix, pairs, anchored in (("un", un_pairs, True), ("ss", ss_pairs, False)):
             offer = discovery_pool.continuations(full_hist, listed, cutoff.date(), store.rows,
                                                  pairs, cont_chain)
@@ -1184,19 +1295,112 @@ def run(max_eval: int) -> dict:
                           if k.startswith(served + "_")}
             if b := began & follows[prefix]:
                 m[f"{prefix}_cover"] = len(b & set(offer)) / len(b)
-        # rated or dropped after the cutoff: the future titles and the drops
-        watched = set(items) | disliked
-        for prefix, ids in lists.items():
-            w50 = set(ids[:50]) & watched
-            if w50:
-                m[f"{prefix}like50"] = len(w50 & liked) / len(w50)
-        return m, top[:20]
+        nexts = m
+
+        def build() -> tuple[dict, list[int]]:
+            """Safe Bets, Discover and Hidden Gems, as the arm's settings build them."""
+            rows = [row_of(store, m) for m in pool_all if m not in skip]
+            # as a run with the arm's mix: no long-memory model at 0
+            sb_pool, sb = ranked(scorer, rows, li, fam, store, history=hist,
+                                 long_model=long_model if CFG.safe_bets_memory_mix > 0 else None,
+                                 cutoff=cutoff)
+            top = [c.mal_id for c in sb]
+            disc_pool, disc = ranked(scorer, rows, li, fam, store, "discover", taken=set(top),
+                                     history=hist, cutoff=cutoff)
+            gems_rows = [row_of(store, m) for m in gems_all if m not in skip]
+            gems_pool, gems = ranked(scorer, gems_rows, li, fam, store, "hidden_gems",
+                                     history=hist, cutoff=cutoff,
+                                     taken=set(top[:CFG.gems_skip_safe_bets]))
+            gem_ids = [c.mal_id for c in gems]
+            # Discover as shown: with config.discover_gems_every every Nth slot
+            # from Hidden Gems' list (surfaces.interleave), which is then no tab
+            plain = [c.mal_id for c in disc]
+            every = CFG.discover_gems_every
+            shown = interleave(plain, gem_ids, set(top), every) if every > 0 else plain
+            # measured against the whole history before the cutoff, not the
+            # budget's sample: the habit, not what the model happened to see
+            ages = rank.age_mix(full_hist, year_of(store), cutoff.year)
+            m = user_metrics(scorer, top, items, truth, liked, disliked)
+            sb_ok = {r["mal_id"] for r in rows}
+            gems_ok = {r["mal_id"] for r in gems_rows if gem(store.rows[r["mal_id"]])}
+            for prefix, scored, ok in (("", sb_pool, sb_ok), ("disc_", disc_pool, sb_ok - set(top)),
+                                       ("gems_", gems_pool, gems_ok)):
+                m |= headroom(scored, ok, liked, prefix)
+            m |= age_metrics(top, ages) | repeats(top, store)
+            # Safe Bets by "liked": how its order lands among what was rated or dropped
+            m |= liked_order(sb, sb_pool, sb_ok, liked, (set(items) | disliked) & sb_ok)
+            m |= list_metrics(shown, liked, disliked, "disc_")
+            m |= age_metrics(shown, ages, "disc_")
+            m |= repeats(shown, store, "disc_")
+            m |= list_metrics([c.mal_id for c in gems], liked, disliked, "gems_")
+            m |= age_metrics([c.mal_id for c in gems], ages, "gems_")
+            m |= repeats([c.mal_id for c in gems], store, "gems_")
+            # the lesser-known liked titles each list finds in its first 20, by
+            # MAL's raw rank and by the age-fair one - fixed definitions, whatever
+            # the pool rule
+            tails = {"r": {x for x in liked if (store.rows[x].get("mal_popularity") or 99999)
+                           > popularity.GEMS_FROM},
+                     "g": {x for x in liked if GEM_RANKS.get(x, 99999) > popularity.GEMS_FROM}}
+            lists = {"": top, "disc_": shown, "gems_": gem_ids}
+            # one Discover tab with every Nth slot a gem, in place of two tabs:
+            # every arm measures each N, so it compares paired with plain Discover
+            for n in DMIX_EVERY:
+                lists[f"dmix{n}_"] = mixed = interleave(plain, gem_ids, set(top), n)
+                m |= list_metrics(mixed, liked, disliked, f"dmix{n}_")
+                m |= age_metrics(mixed, ages, f"dmix{n}_")
+            for prefix, ids in lists.items():
+                for k, t in tails.items():
+                    if t:
+                        m[f"{prefix}tl20{k}"] = len(set(ids[:20]) & t) / len(t)
+            m["gems_sb20"] = len(set(gem_ids[:20]) & set(top[:20])) / 20
+            for prefix in ("", "disc_", "gems_"):
+                m |= age_recall(lists[prefix], liked, store, cutoff.year, prefix)
+            # the three tabs' first 50 together: a title moving from one tab to
+            # another leaves this unchanged, so it tells a shift between tabs
+            # from a gain (2026-11-07: Safe Bets' learned order trained within
+            # age groups took Discover's older hits and left it its new ones)
+            union = list(dict.fromkeys(top[:50] + lists["disc_"][:50] + gem_ids[:50]))
+            if liked:
+                m["any_r50"] = len(set(union) & liked) / len(liked)
+                # Safe Bets' and Discover's alone: the two tabs left once Hidden
+                # Gems is part of Discover (config.discover_gems_every)
+                m["any2_r50"] = len(set(top[:50] + lists["disc_"][:50]) & liked) / len(liked)
+            m |= age_recall(union, liked, store, cutoff.year, "any_", n=len(union))
+            # what the user went on to put on Plan to Watch (described): a title
+            # they had not decided on at the cutoff and then wanted - the app's
+            # "queued", its most frequent reaction - whatever became of it later
+            if len(planned) >= 2:
+                for prefix in ("", "disc_", "gems_"):
+                    m[f"{prefix}q50"] = len(set(lists[prefix][:50]) & planned) / len(planned)
+                m["any_q50"] = len(set(union) & planned) / len(planned)
+            past = past_season(store, liked, cutoff.date())
+            for prefix in ("", "disc_", "gems_"):
+                m |= past_metrics(lists[prefix], past, prefix)
+            if len(past) >= 3:
+                m["any_r50p"] = len(set(union) & past) / len(past)
+            # rated or dropped after the cutoff: the future titles and the drops
+            watched = set(items) | disliked
+            for prefix, ids in lists.items():
+                w50 = set(ids[:50]) & watched
+                if w50:
+                    m[f"{prefix}like50"] = len(w50 & liked) / len(w50)
+            return m, top
+
+        out = {}
+        for name, over in ARMS:
+            with arm_settings(over):
+                m, top = build()
+            out[name] = (m | nexts, top[:20])
+        return out
 
     groups = [(f"sampled {budget}", budget, max_eval) for budget in BUDGETS]
     if WHOLE_USERS > 0 and ASOF is not None:
         groups.append((WHOLE, 0, WHOLE_USERS))
     for group, budget, most in groups:
-        per, tops, pops = {}, [], []
+        per = {name: {} for name, _ in ARMS}
+        tops = {name: [] for name, _ in ARMS}
+        pops = {name: [] for name, _ in ARMS}
+        done = 0
         urng = np.random.default_rng(SEED + budget)
         # every draw here, in C's order; the users are evaluated a chunk at a
         # time on config.train_workers processes (recsys/parallel.py) and taken
@@ -1239,38 +1443,42 @@ def run(max_eval: int) -> dict:
                              history, began, planned)))
         chunk = 8 * parallel.workers()
         for k in range(0, len(todo), chunk):
-            if len(per) >= most:
+            if done >= most:
                 break
             part = todo[k:k + chunk]
-            for (u, _), (m, top) in zip(part, parallel.run(_evaluate, [a for _, a in part],
-                                                           evaluate)):
-                if len(per) >= most:
+            for (u, _), res in zip(part, parallel.run(_evaluate, [a for _, a in part], evaluate)):
+                if done >= most:
                     break
-                if m is None:
+                if res is None:
                     continue
-                per[str(u)] = m
-                tops.append(set(top))
-                pops.extend(store.rows[x].get("mal_popularity") or 99999 for x in top)
-        pairs = list(itertools.islice(itertools.combinations(range(len(tops)), 2), 3000))
-        out["groups"][group] = {
-            "users": per,
-            "overlap": float(np.mean([len(tops[a] & tops[b]) / len(tops[a] | tops[b])
-                                      for a, b in pairs])) if pairs else None,
-            "pop": float(np.median(pops)) if pops else None}
-        print(f"  {group}: {len(per)} users [{time.time() - t0:.0f}s]", flush=True)
+                done += 1
+                for name, (m, top) in res.items():
+                    per[name][str(u)] = m
+                    tops[name].append(set(top))
+                    pops[name].extend(store.rows[x].get("mal_popularity") or 99999 for x in top)
+        for name, _ in ARMS:
+            ts, ps = tops[name], pops[name]
+            pairs = list(itertools.islice(itertools.combinations(range(len(ts)), 2), 3000))
+            outs[name]["groups"][group] = {
+                "users": per[name],
+                "overlap": float(np.mean([len(ts[a] & ts[b]) / len(ts[a] | ts[b])
+                                          for a, b in pairs])) if pairs else None,
+                "pop": float(np.median(ps)) if ps else None}
+        print(f"  {group}: {done} users [{time.time() - t0:.0f}s]", flush=True)
 
     # the reference profile, 8 temporal splits
     ref = static["ref"]
     le = ref["le"]
     rated = sorted([r for r in le if r["score"] > 0], key=lambda r: r["at"])
     mean = float(np.mean([r["score"] for r in rated]))
-    per, tops, pops = {}, [], []
+    per = {name: {} for name, _ in ARMS}
+    pops = {name: [] for name, _ in ARMS}
     for h in REF_SPLITS:
         test = rated[-h:]
         cutoff = test[0]["at"]
         test_ids = {r["mal_id"] for r in test}
         hist = [r for r in le if r["mal_id"] not in test_ids and r["at"] < cutoff]
-        m, top = evaluate(hist, cutoff, {r["mal_id"] for r in hist},
+        res = evaluate(hist, cutoff, {r["mal_id"] for r in hist},
                           [r["mal_id"] for r in test],
                           np.array([float(r["score"]) for r in test]),
                           {r["mal_id"] for r in test if r["score"] >= max(mean, 7.0)},
@@ -1279,15 +1487,17 @@ def run(max_eval: int) -> dict:
                            if r["at"] >= cutoff and r["status"] != "plan_to_watch"},
                           {r["mal_id"] for r in le
                            if r["at"] >= cutoff and r["status"] == "plan_to_watch"})
-        if m is None:
+        if res is None:
             continue
-        per[f"split {h}"] = m
-        tops.append(set(top))
-        pops.extend(store.rows[x].get("mal_popularity") or 99999 for x in top)
-    out["groups"]["reference"] = {"users": per, "overlap": None, "pop": float(np.median(pops))}
-    out["seconds"] = round(time.time() - t0)
-    out["peak_mb"] = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024)
-    return out
+        for name, (m, top) in res.items():
+            per[name][f"split {h}"] = m
+            pops[name].extend(store.rows[x].get("mal_popularity") or 99999 for x in top)
+    for name, o in outs.items():
+        o["groups"]["reference"] = {"users": per[name], "overlap": None,
+                                    "pop": float(np.median(pops[name]))}
+        o["seconds"] = round(time.time() - t0)
+        o["peak_mb"] = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024)
+    return outs
 
 
 # ---------------------------------------------------------------- compare --
@@ -1364,6 +1574,22 @@ def compare(new: dict, old: dict | None) -> bool:
             if m not in PRIMARY and g != "reference":
                 verdict += "  (described)"
             print(f"{line}{base:9.4f}{mean_d:+9.4f}{2 * se:8.4f}  {verdict}")
+        if go is not None and g != "reference":
+            for m, margin in GUARDS.items():
+                d, base = paired(gn, go, m)
+                if len(d) < 2 or not np.isfinite(base):
+                    continue
+                se = float(d.std(ddof=1) / np.sqrt(len(d)))
+                bound = -margin * base
+                lo, hi = float(d.mean()) - 2 * se, float(d.mean()) + 2 * se
+                if hi < bound:
+                    verdict, ok = "INFERIOR", False
+                elif lo > bound:
+                    verdict = "within"
+                else:
+                    verdict = "unclear"
+                print(f"   guard {m:<9} change {d.mean():+.4f} [{lo:+.4f}, {hi:+.4f}]"
+                      f"  margin {bound:+.4f}  {verdict}")
         for k, label in (("overlap", "overlap"), ("pop", "pop#")):
             if gn.get(k) is not None:
                 b = f"{go[k]:9.3f}" if go and go.get(k) is not None else ""
@@ -1371,6 +1597,10 @@ def compare(new: dict, old: dict | None) -> bool:
     if pvalues:
         print(f"\ngate: {len(pvalues)} primary comparisons, Holm at {ALPHA}: "
               f"{len(decided)} decided")
+    if old and old.get("objective") != new.get("objective"):
+        print(f"\nnote: the gate of {new.get('objective') or 'before 2026-12-05'}, the baseline"
+              f" was run under {old.get('objective') or 'the one before 2026-12-05'}"
+              " (the per-user values compare all the same)")
     if old and old.get("aired_only", False) != new.get("aired_only", False):
         print("\nnote: one run took every title as a candidate, the other only those aired by"
               " the cutoff (AIRED_ONLY) - not comparable")
@@ -1405,6 +1635,10 @@ def main() -> int:
                     help="also N held-out users on their whole list before the cutoff (WHOLE)")
     ap.add_argument("--freeze", action="store_true",
                     help="read the live tables as the first frozen run did (data/live.pkl)")
+    ap.add_argument("--arm", action="append", default=[], metavar="NAME:KEY=VALUE[,...]",
+                    help="also this arm, from the same fits (ARMS): its results as"
+                         " bench/<tag>NAME.json, compared with the base arm's")
+    ap.add_argument("--tag", default="", help="the arm files' prefix (bench/<tag>NAME.json)")
     ap.add_argument("--compare", nargs=2, metavar=("NEW", "BASE"),
                     help="compare two saved runs (latest.json, baseline.json) without running")
     a = ap.parse_args()
@@ -1423,8 +1657,20 @@ def main() -> int:
         print(f"live tables frozen: {sorted(LIVE) or 'from this run'}", flush=True)
     global ASOF_DAYS, WHOLE_USERS
     ASOF_DAYS, WHOLE_USERS = a.asof, a.whole
-    new = run(a.max_eval)
+    ARMS.extend(parse_arm(x) for x in a.arm)
+    if len({name for name, _ in ARMS}) < len(ARMS):
+        raise SystemExit("--arm: every arm its own name")
+    outs = run(a.max_eval)
+    new = outs["base"]
     LATEST.write_text(json.dumps(new, indent=1))
+    if len(ARMS) > 1:
+        for name, o in outs.items():
+            (HERE / f"{a.tag}{name}.json").write_text(json.dumps(o, indent=1))
+        for name, over in ARMS[1:]:
+            print(f"\n######## arm {name} {over} against base")
+            compare(outs[name], new)
+        print(f"\narms written as bench/{a.tag}<name>.json")
+        return 0
     old = json.loads(BASELINE.read_text()) if BASELINE.exists() else None
     ok = compare(new, old)
     if a.save_baseline:

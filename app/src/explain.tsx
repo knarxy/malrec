@@ -52,7 +52,9 @@ export function Why({ reasons }: { reasons: Reason[] }) {
   const common = labels.includes('common on lists like yours')
   const profile = labels.some((l) => PROFILE.has(l))
 
+  const start = startsWith(reasons)
   const s: ReactNode[] = []
+  if (start) s.push(withTitles(t('x.starts_with'), start.title))
   if (cont) {
     // a sequel of a title finished without a score has no score to quote
     const key = coming ? 'x.new_in' : cont.your_score ? 'x.continues' : 'x.continues_done'
@@ -89,6 +91,13 @@ export function Why({ reasons }: { reasons: Reason[] }) {
   )
 }
 
+/** This Season's later season of a series the user has not reached: where it
+ *  starts for them, which the score and the reasons are about. */
+export function startsWith(reasons: Reason[] | null | undefined) {
+  return (reasons ?? []).find(
+    (r): r is Extract<Reason, { kind: 'starts_with' }> => r.kind === 'starts_with')
+}
+
 /** The attributes the user's own ratings clearly rate above their average. */
 function pros(reasons: Reason[]): Evidence[] {
   const ev = reasons.find(
@@ -99,10 +108,12 @@ function pros(reasons: Reason[]): Evidence[] {
 /** Drivers are drawn on one fixed scale, so bars compare across cards. */
 const DRIVER_SCALE = 1.05
 
-/** The card's reasons, laid out rather than written: the titles on your list
- *  it is tied to (with your score), what speaks for it as bars split into
- *  your list's signals and the community's, and its matching tags. Titles
- *  with neither a link nor drivers fall back to the written sentences. */
+/** The card's reasons, laid out rather than written: one line naming the
+ *  titles on your list it is tied to (with your score), and what speaks for
+ *  it as up to three bars split into your list's signals and the
+ *  community's. Titles with neither a link nor drivers fall back to the
+ *  written sentences. Its tags are in the drawer: on the card they mostly
+ *  repeated the bars and the genres (2026-12-05, a card was a phone screen). */
 export function Reasons({ item }: { item: Recommendation }) {
   const { t, label } = useI18n()
   const reasons = item.reasons ?? []
@@ -120,37 +131,34 @@ export function Reasons({ item }: { item: Recommendation }) {
   const drivers = [
     ...pros(reasons).map((e) => ({ label: e.label, weight: e.lift, personal: true, tag: e.kind === 'theme' ? e.name : null })),
     ...community.map((d) => ({ ...d, tag: null })),
-  ].sort((a, b) => b.weight - a.weight).slice(0, 4)
-  const tags = reasons.find(
-    (r): r is Extract<Reason, { kind: 'tags' }> => r.kind === 'tags')?.tags ?? []
+  ].sort((a, b) => b.weight - a.weight).slice(0, 3)
   const gem = reasons.some((r) => r.kind === 'deep_cut')
-
-  const links = cont
-    ? [{ title: cont.title, score: cont.your_score, note: t(coming ? 'r.new_in' : 'r.continues') }]
-    : liked.slice(0, 3).map((l) => ({ title: l.title, score: l.your_score, note: null }))
+  const start = startsWith(reasons)
+  const two = liked.slice(0, 2)
+  // a sequel of a title finished without a score has no score to quote
+  const link = cont
+    ? withTitles(t(coming ? 'r.line_new_in' : cont.your_score ? 'r.line_continues' : 'r.line_continues0',
+      { s: cont.your_score }), cont.title)
+    : two.length
+      ? withTitles(t(two.length > 1 ? 'r.line_liked2' : 'r.line_liked1',
+        { s1: two[0].your_score, s2: two[1]?.your_score ?? '' }), two[0].title, two[1]?.title)
+      : null
 
   return (
     <div className="reasons">
       <div className="r-links">
+        {start && (
+          <div className="r-start">{withTitles(t('r.starts_with'), start.title)}</div>
+        )}
         {(coming || item.also_in || gem) && (
           <div className="r-flags">
             {coming && <Why reasons={[coming]} />}
             {item.also_in && <span className="flag">{t('card.also_in', { tab: t(`tab.${item.also_in}`) })}</span>}
-            {gem && <span className="flag">{t('r.gem')}</span>}
+            {gem && <span className="flag" title={t('r.gem_title')}>{t('r.gem')}</span>}
           </div>
         )}
-        {links.length > 0 ? (
-          <>
-            <div className="r-h">{t(cont ? 'r.continues_h' : 'r.liked_h')}</div>
-            <ul className="r-liked">
-              {links.map((l) => (
-                <li key={l.title}>
-                  <span className="r-title">{l.title}{l.note && <span className="r-note"> · {l.note}</span>}</span>
-                  {l.score ? <b>{l.score}</b> : null}
-                </li>
-              ))}
-            </ul>
-          </>
+        {link ? (
+          <div className="r-line">{link}</div>
         ) : (
           <Why reasons={reasons.filter((r) => r.kind !== 'coming')} />
         )}
@@ -171,11 +179,6 @@ export function Reasons({ item }: { item: Recommendation }) {
               </span>
             </div>
           ))}
-        </div>
-      )}
-      {tags.length > 0 && (
-        <div className="r-tags">
-          {tags.slice(0, 5).map((g) => <TagLink tag={g} className="tag" key={g} />)}
         </div>
       )}
     </div>
@@ -205,7 +208,7 @@ export function Likely({ item }: { item: Recommendation }) {
   return (
     <div className="likely" title={t('likely.title')}>
       {t(l.low === l.high ? 'likely.one' : 'likely', { lo: l.low, hi: l.high })}
-      {' · '}{t('p9', { p: Math.round(l.p9 * 100) })}
+      {' · '}<span className="nowrap">{t('p9', { p: Math.round(l.p9 * 100) })}</span>
     </div>
   )
 }

@@ -117,6 +117,15 @@ services:
       # recall@50 +.014, the three tabs together +.011); from 150 on the whole
       # share only takes Discover's new titles (bench.py --asof 182, 2026-11-08)
       ORDER_RANKER_SHORT: ${ORDER_RANKER_SHORT:-40}
+      # Safe Bets by "liked" (the owner, 2026-12-05; rank.liked_shift): the
+      # key's first 300 reordered halfway toward the prediction. Among what
+      # users rated or dropped later, liked ones further up (lauc +.020 /
+      # +.034 / +.025 at 150 / 400 / whole lists), like50 +.02 to +.035; its
+      # top 10 finds ~.01 fewer, which Discover then shows - the two tabs
+      # together unchanged. 1.0 or 0.7 lose Safe Bets' finding past the guard
+      # (bench.py --arm, results_liked_2026-12-05.txt)
+      SAFE_BETS_LIKED: ${SAFE_BETS_LIKED:-0.5}
+      SAFE_BETS_LIKED_POOL: ${SAFE_BETS_LIKED_POOL:-300}
       # Safe Bets' learned order also sees the population model's parts apart
       # (config.ranker_signal_features): the reference profile's recall@50
       # .423 -> .484, the sampled users' +.010 at 150 entries (from Discover,
@@ -127,10 +136,21 @@ services:
       # 2026-10-11); Discover's at 0.75 since its ranker learns on age-balanced
       # labels (config.ranker_age_balance, 2026-10-25)
       DISCOVER_RANKER_WEIGHT: ${DISCOVER_RANKER_WEIGHT:-0.75}
-      # Hidden Gems' alone, without the hand key: its top 10 finds about twice
-      # the liked titles, and its pool is its own, so no other tab moves
-      # (experiments/bench.py --asof 182, G1_T, 2026-11-08)
-      GEMS_RANKER_WEIGHT: ${GEMS_RANKER_WEIGHT:-1}
+      # Hidden Gems by the hand key alone again (2026-12-05): its learned
+      # order at 1 had been measured while the benchmark's item store read the
+      # live catalogue; re-measured without that, 0 finds more of the liked
+      # gems - recall@50 +.016/+.018/+.028 at 150/400 entries/whole lists,
+      # past Holm - and no other tab moves (bench.py --arm, lev2-gw0;
+      # experiments/results_liked_2026-12-05.txt)
+      GEMS_RANKER_WEIGHT: ${GEMS_RANKER_WEIGHT:-0}
+      # Discover's novelty in the rerank (rank.novelty; code default 1.0):
+      # Discover is judged by what it finds that you would hardly find
+      # yourself (popularity-weighted recall, ips50): 2.0 +.010/+.026/+.013/
+      # +.015 at 25/150/400 entries/whole lists, the older liked titles not
+      # worse (2026-12-05, final-new; 1.5 finds less, +.009 to +.021, but
+      # treats the reference profile better: its Discover recall +.033
+      # against +.002)
+      DISCOVER_NOVELTY_WEIGHT: ${DISCOVER_NOVELTY_WEIGHT:-2.0}
       # one discovery tab: every 3rd slot of Discover from Hidden Gems' own
       # list, which is then no tab of its own (at 400 entries Discover's
       # recall@50 .051 -> .077; one order over both pools found hardly more
@@ -169,6 +189,14 @@ services:
       # both kinds
       LEARNING_SINCE: ${LEARNING_SINCE:-2026-11-09}
       MALREC_MIGRATIONS: /app/db/migrations
+      # BLAS threads per process (the worker and the lab set their own): unset,
+      # numpy starts one per host core (8) inside the API's 2 CPUs, and a model
+      # fit - a drawer's, or a `docker exec ... build-all` - spends most of its
+      # time throttled; three list rebuilds at once took 3-20 minutes an
+      # account instead of seconds (2026-12-05)
+      OMP_NUM_THREADS: ${API_BLAS_THREADS:-2}
+      OPENBLAS_NUM_THREADS: ${API_BLAS_THREADS:-2}
+      MKL_NUM_THREADS: ${API_BLAS_THREADS:-2}
     # job logs, read-only, for the admin panel's status page
     volumes:
       - ./logs:/app/logs:ro

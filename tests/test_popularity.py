@@ -75,3 +75,33 @@ def test_known_already_takes_points_off_old_famous_titles_only(monkeypatch):
     assert known_already(titles, 0.0, 2026) == {}
     half = known_already(titles, 0.5, 2026)
     assert math.isclose(half[1], got[1] / 2)
+
+
+def test_deep_cut_needs_the_gem_pool_and_a_settled_audience(monkeypatch):
+    """The "Geheimtipp" flag (2026-12-05): raw popularity put it on nearly
+    every new show; now only Hidden Gems' pool, never what is airing or began
+    within DEEP_CUT_DAYS."""
+    monkeypatch.setattr(pop, "GROWTH", CURVE)
+    today = dt.datetime.now(dt.UTC).date()
+    long_ago = today - dt.timedelta(days=4000)
+    rows = [  # bars from 2,500 well-known titles: #1,200 has 100,000 - 1,200 members
+        {"mal_id": 10_000 + k, "mal_popularity": k, "members": 100_000 - k,
+         "start_date": long_ago, "status": "finished_airing"} for k in range(1, 2500)]
+    rows += [
+        {"mal_id": 1, "mal_popularity": 3000, "members": 2_000, "start_date": long_ago,
+         "status": "finished_airing"},                                   # a deep cut
+        {"mal_id": 2, "mal_popularity": 3000, "members": 2_000,
+         "start_date": today - dt.timedelta(days=30), "status": "currently_airing"},
+        {"mal_id": 3, "mal_popularity": 3000, "members": 2_000,
+         "start_date": today - dt.timedelta(days=60), "status": "finished_airing"},
+        {"mal_id": 4, "mal_popularity": 3000, "members": 2_000, "start_date": None,
+         "status": "finished_airing"},
+        {"mal_id": 5, "mal_popularity": 900, "members": 99_500, "start_date": long_ago,
+         "status": "finished_airing"},                                   # well known
+    ]
+    import malrec.db
+    monkeypatch.setattr(malrec.db, "query", lambda *a, **k: rows)
+    monkeypatch.setitem(pop._cache, "day", None)
+    assert {1, 2, 3, 4} <= pop.gem_ids("grown") and 5 not in pop.gem_ids("grown")
+    assert pop.deep_cut_ids("grown") & {1, 2, 3, 4, 5} == {1}
+    monkeypatch.setitem(pop._cache, "day", None)

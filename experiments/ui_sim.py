@@ -2,8 +2,9 @@
 and as a desktop browser, Firefox headless through Selenium. Per viewport:
 the start page, each --search (its results, then the first hit's drawer: top,
 its "Why"/"Is it for you?" section and the blend with the shown score),
-and the first card's full reasoning; screenshots to --out, each drawer's
-text printed.
+the first card's full reasoning, each --tab with its first card's, and with
+--filters the filter panel and its chips; screenshots to --out, each
+drawer's text printed.
 
 Runs on the machine with the frontend (`make sim-ui`, the API through `make
 sim-tunnel`), in its own venv (`make sim-shots` makes .venv-ui). Read the
@@ -97,6 +98,47 @@ def first_card(d, out: Path, name: str) -> None:
         drawer(d, out, name)
 
 
+def open_tab(d, out: Path, name: str, label: str) -> bool:
+    """A tab by its label (either language), its page, its first card's reasoning."""
+    tabs = [b for b in visible(d, '[role="tab"]') if b.text.strip() == label]
+    if not tabs:
+        print(f"{name}: no tab {label!r}")
+        return False
+    tabs[0].click()
+    WebDriverWait(d, 180).until(lambda d: visible(d, ".card") or visible(d, ".empty"))
+    time.sleep(1.5)
+    d.save_screenshot(str(out / f"{name}.png"))
+    first_card(d, out, name)
+    return True
+
+
+def filter_panel(d, out: Path, name: str) -> None:
+    """The filter: its panel, one format and one hidden genre chosen, the row
+    with their chips; then cleared again (they are saved to the account)."""
+    d.execute_script("window.scrollTo(0, 0)")
+    visible(d, ".fbtn")[0].click()
+    WebDriverWait(d, 30).until(lambda d: visible(d, ".fpanel .flist-item"))
+    time.sleep(0.6)
+    d.save_screenshot(str(out / f"{name}-panel.png"))
+    visible(d, ".fpanel .fopt")[0].click()               # the first format
+    time.sleep(0.4)
+    box = visible(d, ".fpanel .fsearch")[0]
+    box.send_keys("ec")
+    time.sleep(0.4)
+    d.save_screenshot(str(out / f"{name}-search.png"))
+    visible(d, ".fpanel .flist-item")[0].click()         # the first genre found
+    time.sleep(0.6)
+    visible(d, ".fpanel-foot button")[0].click()
+    WebDriverWait(d, 60).until(lambda d: visible(d, ".card") or visible(d, ".empty"))
+    time.sleep(1.5)
+    d.save_screenshot(str(out / f"{name}-chips.png"))
+    print(f"{name}: {' | '.join(c.text for c in visible(d, '.controls-row button'))}")
+    clear = visible(d, ".fclear")
+    if clear:
+        clear[0].click()
+    time.sleep(1.0)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:5173/")
@@ -104,6 +146,9 @@ def main() -> None:
     ap.add_argument("--search", action="append", default=[],
                     help="a query to look up (repeat); default: fairy tail")
     ap.add_argument("--only", choices=sorted(VIEWPORTS))
+    ap.add_argument("--tab", action="append", default=[],
+                    help="a tab's label to open (repeat), e.g. 'Aktuelle Season'")
+    ap.add_argument("--filters", action="store_true", help="the filter panel and its chips")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -114,9 +159,13 @@ def main() -> None:
         try:
             start(d, a.url)
             d.save_screenshot(str(out / f"{vp}-home.png"))
-            for q in a.search or ["fairy tail"]:
+            if a.filters:
+                filter_panel(d, out, f"{vp}-filters")
+            for q in a.search or ([] if a.tab or a.filters else ["fairy tail"]):
                 search(d, out, f"{vp}-{q.replace(' ', '_')}", q)
             first_card(d, out, f"{vp}-card1")
+            for label in a.tab:
+                open_tab(d, out, f"{vp}-tab-{label.replace(' ', '_')}", label)
         finally:
             d.quit()
     print(f"screenshots in {out}/")

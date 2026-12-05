@@ -10,6 +10,9 @@ export type Reason =
   | { kind: 'tags'; tags: string[] }
   | { kind: 'same_franchise' }
   | { kind: 'deep_cut' }
+  /** This Season: a later season of a series the user has not reached, scored as
+   *  where the series starts for them (mal_id, title) */
+  | { kind: 'starts_with'; mal_id: number; title: string }
   /** what the user's own ratings clearly say about the title's attributes */
   | { kind: 'evidence'; items: Evidence[] }
   | {
@@ -193,7 +196,7 @@ export interface Breakdown {
   ranking?: {
     relevance_z: number; relevance_bonus: number; novelty: number; novelty_bonus: number
     memory_bonus?: number; popularity_bonus?: number; risk_penalty?: number; passed_over?: number
-    known_already?: number
+    known_already?: number; learned_bonus?: number; liked_bonus?: number
     predicted?: number; order_score?: number
     /** the risk penalty by reason (negative), when there is one */
     risk_parts?: Partial<Record<'long' | 'disagree' | 'unfamiliar' | 'acclaim', number>>

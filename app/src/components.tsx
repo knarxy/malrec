@@ -1,9 +1,9 @@
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import {
   api, ApiError, type Breakdown, type Evidence, type Filters,
-  type Recommendation, type SearchHit, type SimilarHit,
+  type Reason, type Recommendation, type SearchHit, type SimilarHit,
 } from './api'
-import { Likely, POPULARITY, Reasons, Why } from './explain'
+import { Likely, POPULARITY, Reasons, startsWith, Why } from './explain'
 import { useI18n } from './i18n'
 import { TagLink } from './tags'
 import { effectiveTheme, setTheme, type Theme } from './theme'
@@ -210,13 +210,24 @@ export function Card({
         {/* feedback always goes to the signed-in account, so an admin
             looking at someone else's lists must not get the button */}
         {canQueue && (
-          <button onClick={dismiss} disabled={busy}>
+          <button className="quiet" onClick={dismiss} disabled={busy}>
             {dismissed ? t('Undo') : t('Not for me')}
           </button>
         )}
         <button className="link" onClick={() => onOpen(item)}>{t('card.full_why')}</button>
       </div>
     </article>
+  )
+}
+
+/** A few grey lines where text is about to appear: the drawer's breakdown
+ *  and similar titles load after it opens, and a block the size of what
+ *  comes keeps the page from jumping when it does. */
+function LineSkeleton({ n, label }: { n: number; label: string }) {
+  return (
+    <div className="line-skel" role="status" aria-label={label}>
+      {Array.from({ length: n }, (_, i) => <span key={i} style={{ width: `${92 - (i * 17) % 40}%` }} />)}
+    </div>
   )
 }
 
@@ -353,7 +364,7 @@ function WhyPanel({ user, mal_id, surface, rank, rated }: {
     return () => { alive = false }
   }, [user, mal_id, surface, onList])
 
-  if (b === undefined) return <p className="surface-note">{t('Loading…')}</p>
+  if (b === undefined) return <LineSkeleton n={5} label={t('Loading…')} />
   if (b === null) return <p className="surface-note">{t('why.none')}</p>
   const p = b.personal !== null ? Math.round(b.personal_share * 100) : 0
   const liked = b.because_you_liked.filter((l) => l.your_score > b.your_mean).slice(0, 2)
@@ -366,6 +377,8 @@ function WhyPanel({ user, mal_id, surface, rank, rated }: {
     { key: 'relevance', v: r.relevance_bonus },
     { key: 'novelty', v: r.novelty_bonus },
     { key: 'memory', v: r.memory_bonus ?? 0 },
+    { key: 'learned', v: r.learned_bonus ?? 0 },
+    { key: 'liked', v: r.liked_bonus ?? 0 },
     { key: 'popularity', v: r.popularity_bonus ?? 0 },
     { key: 'passed', v: r.passed_over ?? 0 },
     { key: 'known', v: r.known_already ?? 0 },
@@ -505,6 +518,8 @@ export function Details({
   onRated: (mal_id: number) => void
 }) {
   const { t, label } = useI18n()
+  const tags = item.reasons?.find(
+    (r): r is Extract<Reason, { kind: 'tags' }> => r.kind === 'tags')?.tags ?? []
   const [similar, setSimilar] = useState<SimilarHit[] | null>(null)
   const [score, setScore] = useState(item.list_score ?? 0)
   const [listStatus, setListStatus] = useState<string | null>(item.list_status ?? null)
@@ -601,7 +616,9 @@ export function Details({
         <Why reasons={item.reasons ?? []} />
 
         <h3 className="section-h">{t(!browsed ? 'Why this?' : rated ? 'why.h_rated' : 'why.h_browse')}</h3>
-        <WhyPanel user={user} mal_id={item.mal_id} surface={surface} rank={item.rank} rated={rated} />
+        {/* a later season scored as where the series starts: its breakdown */}
+        <WhyPanel user={user} mal_id={startsWith(item.reasons)?.mal_id ?? item.mal_id} surface={surface}
+                  rank={item.rank} rated={rated} />
 
         {item.synopsis && (
           <>
@@ -615,10 +632,17 @@ export function Details({
         <div className="chips" style={{ marginTop: 14 }}>
           {item.mal_genres?.map((g) => <span className="chip" key={g}>{label(g)}</span>)}
         </div>
+        {/* the title's matching tags: on the card until 2026-12-05, where
+            they mostly repeated its bars and genres */}
+        {tags.length > 0 && (
+          <div className="r-tags drawer-tags">
+            {tags.map((g) => <TagLink tag={g} className="tag" key={g} />)}
+          </div>
+        )}
 
         <h3 className="section-h">{t('Similar in tag space')}</h3>
         {similar === null ? (
-          <p className="surface-note">{t('Loading…')}</p>
+          <LineSkeleton n={4} label={t('Loading…')} />
         ) : (
           <div className="results" style={{ position: 'static', marginTop: 8 }}>
             {similar.map((s) => (
@@ -648,7 +672,27 @@ export function Details({
 
 const MEDIA_TYPES = ['tv', 'movie', 'ona', 'ova', 'special']
 
-/** Filters. Controlled; the parent persists them. */
+/** Length and release presets: most choices are one of a few ranges, so a
+ *  tap instead of two number fields; "custom" keeps the fields for the rest. */
+interface Range { key: string; min?: number; max?: number }
+const LENGTHS: Range[] = [
+  { key: 'short', max: 13 }, { key: 'mid', min: 14, max: 26 }, { key: 'long', min: 27 },
+]
+function eras(year: number): Range[] {
+  return [{ key: 'recent', min: year - 2 }, { key: 'decade', min: year - 9 },
+    { key: 'classic', max: 2009 }]
+}
+const preset = (ranges: Range[], min?: number, max?: number) =>
+  min === undefined && max === undefined ? 'all'
+    : ranges.find((r) => r.min === min && r.max === max)?.key ?? 'custom'
+
+/** Filters (2026-12-05: the panel of number fields and forty genre buttons
+ *  was too heavy). The row shows a "Filter" button and each filter in force
+ *  as a chip that removes it - what is narrowing the list stays in view
+ *  (Baymard: applied filters visible above the results). The choices open
+ *  in a popover, on a phone in a bottom sheet: format as chips, length and
+ *  release as presets with a custom range, genres to hide as a searchable
+ *  list. Every change applies at once; controlled, the parent persists them. */
 export function Controls({ filters, onFilters }: {
   filters: Filters
   onFilters: (f: Filters) => void
@@ -656,64 +700,215 @@ export function Controls({ filters, onFilters }: {
   const { t, label } = useI18n()
   const [open, setOpen] = useState(false)
   const [genres, setGenres] = useState<string[]>([])
+  const box = useRef<HTMLDivElement>(null)
   useEffect(() => {
     if (open && genres.length === 0) api.genres().then(setGenres).catch(() => {})
   }, [open, genres.length])
+  useEffect(() => {
+    if (!open) return
+    const key = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false) }
+    const click = (e: MouseEvent) => {
+      if (box.current && !box.current.contains(e.target as Node)) setOpen(false)
+    }
+    document.addEventListener('keydown', key)
+    document.addEventListener('mousedown', click)
+    return () => { document.removeEventListener('keydown', key); document.removeEventListener('mousedown', click) }
+  }, [open])
 
-  const n = (filters.media_types?.length ? 1 : 0) + (filters.exclude_genres?.length ? 1 : 0)
-    + (filters.eps_min !== undefined || filters.eps_max !== undefined ? 1 : 0)
-    + (filters.year_min !== undefined || filters.year_max !== undefined ? 1 : 0)
-
-  const num = (v: string) => (v.trim() === '' ? undefined : Math.max(0, Math.floor(Number(v))))
-  const toggle = (list: string[] | undefined, v: string) =>
-    list?.includes(v) ? list.filter((x) => x !== v) : [...(list ?? []), v]
+  const year = new Date().getFullYear()
+  const chips = filterChips(filters, year, t, label)
+  const set = (patch: Partial<Filters>) => onFilters(clean({ ...filters, ...patch }))
 
   return (
-    <div className="controls">
+    <div className="controls" ref={box}>
       <div className="controls-row">
-        <span className="spacer" />
-        <button onClick={() => setOpen((o) => !o)} aria-expanded={open}>
-          {t('Filters')}{n > 0 ? ` · ${t('filters.active', { n })}` : ''}
+        <button className={`fbtn${chips.length ? ' on' : ''}`} onClick={() => setOpen((o) => !o)}
+                aria-expanded={open} aria-haspopup="dialog">
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+            <path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0" stroke="currentColor"
+                  strokeWidth="2" strokeLinecap="round" fill="none" />
+            <circle cx="16" cy="6" r="2" stroke="currentColor" strokeWidth="2" fill="none" />
+            <circle cx="10" cy="12" r="2" stroke="currentColor" strokeWidth="2" fill="none" />
+            <circle cx="18" cy="18" r="2" stroke="currentColor" strokeWidth="2" fill="none" />
+          </svg>
+          {t('Filters')}{chips.length > 0 && <span className="fcount">{chips.length}</span>}
         </button>
-        {n > 0 && <button onClick={() => onFilters({})}>{t('Reset')}</button>}
+        {chips.map((c) => (
+          <button key={c.key} className="fchip" onClick={() => set(c.clear)}
+                  aria-label={t('f.remove', { x: c.text })} title={t('f.remove', { x: c.text })}>
+            {c.text}<span aria-hidden="true">×</span>
+          </button>
+        ))}
+        {chips.length > 1 && (
+          <button className="button-link fclear" onClick={() => onFilters({})}>{t('f.clear')}</button>
+        )}
       </div>
       {open && (
-        <div className="filters">
-          <div className="frow">
-            <span className="fk">{t('Format')}</span>
-            {MEDIA_TYPES.map((m) => (
-              <button key={m} className={`tab small${filters.media_types?.includes(m) ? ' on' : ''}`}
-                      aria-pressed={!!filters.media_types?.includes(m)}
-                      onClick={() => onFilters({ ...filters, media_types: toggle(filters.media_types, m) })}>
-                {m.toUpperCase()}
+        <>
+          <div className="fsheet-bg" onClick={() => setOpen(false)} aria-hidden="true" />
+          <div className="fpanel" role="dialog" aria-label={t('Filters')}>
+            <div className="fpanel-head">
+              <b>{t('Filters')}</b>
+              <button className="button-link" onClick={() => onFilters({})} disabled={!chips.length}>
+                {t('f.clear')}
               </button>
-            ))}
+            </div>
+            <fieldset className="fsec">
+              <legend>{t('Format')}</legend>
+              <div className="fopts">
+                {MEDIA_TYPES.map((m) => {
+                  const on = !!filters.media_types?.includes(m)
+                  return (
+                    <button key={m} className={`fopt${on ? ' on' : ''}`} aria-pressed={on}
+                            onClick={() => set({ media_types: toggle(filters.media_types, m) })}>
+                      {t(`fmt.${m}`)}
+                    </button>
+                  )
+                })}
+              </div>
+            </fieldset>
+            <RangePick legend={t('f.length')} ranges={LENGTHS} prefix="len" min={filters.eps_min}
+                       max={filters.eps_max} floor={0}
+                       onPick={(min, max) => set({ eps_min: min, eps_max: max })} />
+            <RangePick legend={t('f.years')} ranges={eras(year)} prefix="yr" min={filters.year_min}
+                       max={filters.year_max} floor={1950}
+                       onPick={(min, max) => set({ year_min: min, year_max: max })} />
+            <GenrePick genres={genres} hidden={filters.exclude_genres ?? []}
+                       onChange={(g) => set({ exclude_genres: g })} />
+            <div className="fpanel-foot">
+              <button className="primary" onClick={() => setOpen(false)}>{t('f.done')}</button>
+            </div>
           </div>
-          <div className="frow">
-            <span className="fk">{t('Episodes')}</span>
-            <input type="number" min={0} placeholder={t('from')} value={filters.eps_min ?? ''}
-                   onChange={(e) => onFilters({ ...filters, eps_min: num(e.target.value) })} />
-            <input type="number" min={0} placeholder={t('to')} value={filters.eps_max ?? ''}
-                   onChange={(e) => onFilters({ ...filters, eps_max: num(e.target.value) })} />
-            <span className="fk">{t('Year')}</span>
-            <input type="number" min={1950} placeholder={t('from')} value={filters.year_min ?? ''}
-                   onChange={(e) => onFilters({ ...filters, year_min: num(e.target.value) })} />
-            <input type="number" min={1950} placeholder={t('to')} value={filters.year_max ?? ''}
-                   onChange={(e) => onFilters({ ...filters, year_max: num(e.target.value) })} />
-          </div>
-          <div className="frow wrap-row">
-            <span className="fk">{t('Hide genres')}</span>
-            {genres.map((g) => (
-              <button key={g} className={`tab small${filters.exclude_genres?.includes(g) ? ' on' : ''}`}
-                      aria-pressed={!!filters.exclude_genres?.includes(g)}
-                      onClick={() => onFilters({ ...filters, exclude_genres: toggle(filters.exclude_genres, g) })}>
-                {label(g)}
-              </button>
-            ))}
-          </div>
-        </div>
+        </>
       )}
     </div>
+  )
+}
+
+function toggle(list: string[] | undefined, v: string): string[] {
+  return list?.includes(v) ? list.filter((x) => x !== v) : [...(list ?? []), v]
+}
+
+/** Without the keys that filter nothing, so "no filters" is `{}` again. */
+function clean(f: Filters): Filters {
+  const out: Filters = {}
+  for (const [k, v] of Object.entries(f) as [keyof Filters, Filters[keyof Filters]][]) {
+    if (v === undefined || (Array.isArray(v) && v.length === 0)) continue
+    ;(out as Record<string, unknown>)[k] = v
+  }
+  return out
+}
+
+/** One chip per filter in force, with what removing it clears. */
+function filterChips(f: Filters, year: number, t: (k: string, v?: Record<string, string | number>) => string,
+  label: (s: string) => string): { key: string; text: string; clear: Partial<Filters> }[] {
+  const out: { key: string; text: string; clear: Partial<Filters> }[] = []
+  if (f.media_types?.length) {
+    out.push({ key: 'fmt', text: f.media_types.map((m) => t(`fmt.${m}`)).join(', '),
+      clear: { media_types: undefined } })
+  }
+  const range = (min: number | undefined, max: number | undefined, ranges: Range[], p: string, unit: string) => {
+    const k = preset(ranges, min, max)
+    if (k === 'all') return null
+    if (k !== 'custom') return t(`f.${p}.${k}`)
+    return min !== undefined && max !== undefined ? t(`f.chip.${unit}`, { a: min, b: max })
+      : min !== undefined ? t(`f.chip.${unit}_min`, { a: min }) : t(`f.chip.${unit}_max`, { b: max ?? '' })
+  }
+  const eps = range(f.eps_min, f.eps_max, LENGTHS, 'len', 'eps')
+  if (eps) out.push({ key: 'eps', text: eps, clear: { eps_min: undefined, eps_max: undefined } })
+  const yrs = range(f.year_min, f.year_max, eras(year), 'yr', 'years')
+  if (yrs) out.push({ key: 'yrs', text: yrs, clear: { year_min: undefined, year_max: undefined } })
+  const hidden = f.exclude_genres ?? []
+  if (hidden.length) {
+    const names = hidden.slice(0, 2).map(label).join(', ')
+    out.push({ key: 'genres', clear: { exclude_genres: undefined },
+      text: t('f.chip.without', { list: hidden.length > 2 ? `${names} +${hidden.length - 2}` : names }) })
+  }
+  return out
+}
+
+/** A range as presets plus "custom" with two fields, committed on Enter or
+ *  when a field is left (not per keystroke: typing 2015 asked for 2, 20 and
+ *  201 on the way). */
+function RangePick({ legend, ranges, prefix, min, max, floor, onPick }: {
+  legend: string; ranges: Range[]; prefix: string; min?: number; max?: number; floor: number
+  onPick: (min?: number, max?: number) => void
+}) {
+  const { t } = useI18n()
+  const current = preset(ranges, min, max)
+  const [custom, setCustom] = useState(current === 'custom')
+  const [lo, setLo] = useState(min?.toString() ?? '')
+  const [hi, setHi] = useState(max?.toString() ?? '')
+  useEffect(() => {
+    setLo(min?.toString() ?? ''); setHi(max?.toString() ?? '')
+    if (min === undefined && max === undefined) setCustom(false)   // removed from its chip
+  }, [min, max])
+  const num = (v: string) => (v.trim() === '' || !Number.isFinite(Number(v)) ? undefined
+    : Math.max(floor, Math.floor(Number(v))))
+  const commit = () => onPick(num(lo), num(hi))
+  const shown = custom ? 'custom' : current
+  return (
+    <fieldset className="fsec">
+      <legend>{legend}</legend>
+      <div className="fopts">
+        {[{ key: 'all' } as Range, ...ranges].map((r) => (
+          <button key={r.key} className={`fopt${shown === r.key ? ' on' : ''}`} aria-pressed={shown === r.key}
+                  onClick={() => { setCustom(false); onPick(r.min, r.max) }}>
+            {t(r.key === 'all' ? 'f.all' : `f.${prefix}.${r.key}`)}
+          </button>
+        ))}
+        <button className={`fopt${shown === 'custom' ? ' on' : ''}`} aria-pressed={shown === 'custom'}
+                onClick={() => setCustom(true)}>{t('f.custom')}</button>
+      </div>
+      {shown === 'custom' && (
+        <div className="frange">
+          <input type="number" inputMode="numeric" min={floor} placeholder={t('from')} value={lo}
+                 aria-label={`${legend} ${t('from')}`} onChange={(e) => setLo(e.target.value)}
+                 onBlur={commit} onKeyDown={(e) => { if (e.key === 'Enter') commit() }} />
+          <span aria-hidden="true">–</span>
+          <input type="number" inputMode="numeric" min={floor} placeholder={t('to')} value={hi}
+                 aria-label={`${legend} ${t('to')}`} onChange={(e) => setHi(e.target.value)}
+                 onBlur={commit} onKeyDown={(e) => { if (e.key === 'Enter') commit() }} />
+        </div>
+      )}
+    </fieldset>
+  )
+}
+
+/** Genres to hide: the hidden ones as chips, the rest behind a search field
+ *  in a short scrolling list - forty buttons at once were a wall. */
+function GenrePick({ genres, hidden, onChange }: {
+  genres: string[]; hidden: string[]; onChange: (g: string[]) => void
+}) {
+  const { t, label } = useI18n()
+  const [q, setQ] = useState('')
+  const needle = q.trim().toLowerCase()
+  const rest = genres.filter((g) => !hidden.includes(g)
+    && (!needle || label(g).toLowerCase().includes(needle) || g.toLowerCase().includes(needle)))
+  return (
+    <fieldset className="fsec">
+      <legend>{t('Hide genres')}</legend>
+      {hidden.length > 0 && (
+        <div className="fopts">
+          {hidden.map((g) => (
+            <button key={g} className="fchip" onClick={() => onChange(hidden.filter((x) => x !== g))}
+                    aria-label={t('f.remove', { x: label(g) })}>
+              {label(g)}<span aria-hidden="true">×</span>
+            </button>
+          ))}
+        </div>
+      )}
+      <input type="search" className="fsearch" placeholder={t('f.genre_search')} value={q}
+             aria-label={t('f.genre_search')} onChange={(e) => setQ(e.target.value)} />
+      <div className="flist" role="group" aria-label={t('Hide genres')}>
+        {rest.map((g) => (
+          <button key={g} className="flist-item" onClick={() => { onChange([...hidden, g]); setQ('') }}>
+            <span>{label(g)}</span><span aria-hidden="true">+</span>
+          </button>
+        ))}
+        {genres.length > 0 && rest.length === 0 && <p className="fnone">{t('f.no_genre')}</p>}
+      </div>
+    </fieldset>
   )
 }
 

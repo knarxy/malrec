@@ -54,6 +54,9 @@ class Settings(BaseSettings):
     worker_threads: int = 1
     # Users whose loaded model the API keeps in memory (~20 MB each).
     scorer_cache_size: int = 16
+    # fit a user's model in the background when their lists are read or they
+    # rate something, and refit an old cached one there (model.warm)
+    model_warmup: bool = True
     # Fernet key for MAL tokens at rest (malrec.tokenbox); generate with
     # python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
     token_key: str = ""
@@ -237,6 +240,13 @@ class Settings(BaseSettings):
     # Discover within noise; from 150 entries on it only moves new titles
     # over from Discover (benchmark at one cutoff, 2026-11-08). 0 = off.
     order_ranker_short: int = 0
+    # Safe Bets for what the user will like (owner, 2026-12-05: Safe Bets by
+    # "liked", Discover by "found"): the first safe_bets_liked_pool titles of
+    # its key - what the user is likely to start - reordered by
+    # (1 - w) z(key) + w z(prediction) (rank.liked_shift). Order only: no
+    # ranker trains on it, the fingerprint stays. 0 = off.
+    safe_bets_liked: float = 0.0
+    safe_bets_liked_pool: int = 150
     # The learned order's training labels weighted against popularity
     # (recsys/ltr.py, inverse_propensity): 0 = plain labels. 0.5 and 1 lifted
     # Safe Bets' IPS recall@50 (+.006-.011 at 150/400 entries) by taking the

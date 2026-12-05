@@ -12,6 +12,7 @@ away.
 from __future__ import annotations
 
 import datetime as dt
+import json
 import logging
 from typing import Any
 
@@ -25,7 +26,7 @@ from .access import Approved, rate_limit, target_user
 from .auth import require_csrf
 from .config import settings
 from .db import one, query, require_one, scalar
-from .model import cached_model, feature_importance, load_latest
+from .model import cached_model, feature_importance, load_latest, warm
 from .rank import familiar_genres, relevance_bonus
 from .recsys.scorer import HybridScorer
 from .surfaces import (
@@ -138,6 +139,7 @@ def recommendations(
     if surface not in shown_surfaces():
         raise HTTPException(404, f"unknown surface {surface!r}")
     uid = target_user(v, user)
+    warm(uid)       # a list opened: a drawer is likely next, and needs the model
     filters = Filters(_csv(types), eps_min, eps_max, year_min, year_max, _csv(exclude_genres))
     items = read_ranked(uid, surface, limit, offset, filters)
     if not items and not scalar(
@@ -164,10 +166,17 @@ def explain(mal_id: int, v: Approved, user: str | None = None, surface: str = "d
     out["evidence"] = taste.evidence_for(uid, mal_id)
     # the placement only for a title on this tab's list: opened from search or
     # the tag panel it used to show another tab's terms (audit 2026-10-23, FE-2)
-    cand = one("SELECT predicted, relevance_z, novelty, novelty_scale, personal_share, bonus,"
-               " pop_bonus, risk FROM rec_candidate"
+    cols = ("predicted, relevance_z, novelty, novelty_scale, personal_share, bonus,"
+            " pop_bonus, risk, learned, liked")
+    cand = one(f"SELECT {cols} FROM rec_candidate"
                " WHERE user_id=%s AND mal_id=%s AND surface=%s",
                (uid, mal_id, surface)) if on_list else None
+    if cand is None and on_list and surface == "this_season":
+        # a later season This Season scored as where its series starts
+        # (surfaces.season_sequels): the card's terms, stored under its id
+        cand = one(f"SELECT {cols} FROM rec_candidate"
+                   " WHERE user_id=%s AND surface=%s AND reasons @> %s::jsonb",
+                   (uid, surface, json.dumps([{"kind": "starts_with", "mal_id": mal_id}])))
     if cand is not None and surface in SPECS:
         rel = float(relevance_bonus(_Share(cand["personal_share"]),
                                     np.array([cand["relevance_z"]]))[0])
@@ -175,6 +184,7 @@ def explain(mal_id: int, v: Approved, user: str | None = None, surface: str = "d
                * float(cand["novelty"]))
         bonus, pop_b = float(cand["bonus"] or 0.0), float(cand["pop_bonus"] or 0.0)
         risk = float(cand["risk"] or 0.0)
+        learned, liked = float(cand["learned"] or 0.0), float(cand["liked"] or 0.0)
         from .surfaces import PASSED_TABS, known_already, passed_over
         passed = passed_over(uid).get(mal_id, 0.0) if surface in PASSED_TABS else 0.0
         known = 0.0
@@ -190,7 +200,13 @@ def explain(mal_id: int, v: Approved, user: str | None = None, surface: str = "d
                           "relevance_bonus": round(rel, 3),
                           "novelty": round(float(cand["novelty"]), 2),
                           "novelty_bonus": round(nov, 3),
-                          "memory_bonus": round(bonus - pop_b + risk, 3),
+                          # what is left of the bonus: Safe Bets' long-memory mix
+                          "memory_bonus": round(bonus - pop_b + risk - learned - liked, 3),
+                          # what users with lists like this went on to start
+                          # (recsys/ltr.py), and Safe Bets' turn toward the
+                          # prediction (rank.liked_shift)
+                          "learned_bonus": round(learned, 3),
+                          "liked_bonus": round(liked, 3),
                           "risk_penalty": round(-risk, 3),
                           "popularity_bonus": round(pop_b, 3),
                           "passed_over": round(passed, 3),
@@ -307,18 +323,33 @@ def search(v: Approved, q: str = Query(min_length=2, max_length=100),
 
 @app.get("/similar/{mal_id}", dependencies=[rate_limit("similar", 120, 60)])
 def similar(mal_id: int, v: Approved, limit: int = Query(20, ge=1, le=50)) -> list[dict]:
-    """Nearest neighbours in AniList tag space - the 'more like this' control."""
-    return query(
-        """
-        SELECT a.mal_id, a.title, a.mal_mean, a.picture_medium,
-               1 - (a.tag_vec <=> src.tag_vec) AS similarity
-          FROM anime a, (SELECT tag_vec FROM anime WHERE mal_id = %s) src
-         WHERE a.tag_vec IS NOT NULL AND src.tag_vec IS NOT NULL AND a.mal_id <> %s
-         ORDER BY a.tag_vec <=> src.tag_vec
-         LIMIT %s
-        """,
-        (mal_id, mal_id, limit),
-    )
+    """Nearest neighbours in AniList tag space - the 'more like this' control.
+    From the tag vectors the API holds anyway (the item store): the cosine of
+    pgvector's <=>, without the database comparing the title with every
+    vector (0.27 s on average, up to 1.8 s, 2026-12-05)."""
+    return similar_titles(mal_id, limit)
+
+
+def similar_titles(mal_id: int, limit: int) -> list[dict]:
+    from .recsys.service import item_store
+    store = item_store()
+    k = store.vec_index.get(mal_id)
+    if k is None:
+        return []
+    V = store.vecs
+    norms = np.linalg.norm(V, axis=1)
+    sim = (V @ V[k]).astype(np.float64) / np.maximum(norms * norms[k], 1e-12)
+    sim[k] = -np.inf
+    n = min(limit, len(sim) - 1)
+    if n <= 0:
+        return []
+    head = np.argpartition(-sim, n - 1)[:n]
+    top = head[np.argsort(-sim[head], kind="stable")]
+    ids = [int(store.vec_ids[i]) for i in top]
+    rows = {r["mal_id"]: r for r in query(
+        "SELECT mal_id, title, mal_mean, picture_medium FROM anime WHERE mal_id = ANY(%s)",
+        (ids,))}
+    return [{**rows[m], "similarity": float(sim[i])} for m, i in zip(ids, top) if m in rows]
 
 
 TAG_UNLISTED_SQL = """

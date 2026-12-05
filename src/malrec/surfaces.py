@@ -39,18 +39,23 @@ from .rank import (
     Candidate,
     age_mix,
     attach_reasons,
+    liked_key,
     model_drivers,
     relevance_bonus,
     rerank,
     retrieve,
     score_candidates,
 )
+from .recsys.popularity import deep_cut_ids
 
 log = logging.getLogger(__name__)
 
-# in tab order: safe_bets is the primary list, discover picks up after it
-SURFACES = ("safe_bets", "discover", "hidden_gems", "next_up", "coming_soon",
-            "plan_to_watch", "side_stories", "this_season")
+# in tab order: safe_bets is the primary list, discover picks up after it;
+# This Season next to it (2026-12-05: it is a discovery tab too, and as the
+# last of seven it was out of sight on a phone). Builds read only Safe Bets'
+# and Up Next's rows, both built first (build_all), so the order is free.
+SURFACES = ("safe_bets", "discover", "this_season", "hidden_gems", "next_up",
+            "coming_soon", "plan_to_watch", "side_stories")
 
 
 def shown_surfaces() -> tuple[str, ...]:
@@ -353,6 +358,71 @@ ELIGIBLE_SQL = """
       JOIN anime a ON a.mal_id = c.mal_id
      ORDER BY c.mal_id
 """
+# This Season's later seasons of a series the user has not reached (owner,
+# 2026-12-05: "that helps discovering too, even if one then starts with the
+# first season"; only in this tab): the airing titles eligible_candidates
+# leaves out because a main-format prequel is not completed - 24 to 37 per
+# account then - with the earliest such prequel, where the series starts for
+# them (not one marked seen, which counts as watched here, nor a recap or
+# compilation, derived_ids). Not when the user dropped a title of the chain. The same base rules as
+# eligible_candidates (036) and the season window of THIS_SEASON_SQL.
+SEASON_SEQUELS_SQL = """
+    WITH RECURSIVE base AS (
+        SELECT a.mal_id, a.title, a.mal_mean, a.mal_popularity
+          FROM anime a
+         WHERE ((a.season_year = %(year)s AND a.season = %(season)s)
+                OR (a.status = 'currently_airing'
+                    AND a.start_date >= current_date - %(window)s::interval))
+           AND format_class(a.media_type) = ANY(%(formats)s)
+           AND coalesce(a.mal_num_scoring_users, 0) >= %(min_scorers)s
+           AND (coalesce(a.status, '') <> 'not_yet_aired' OR a.start_date <= current_date)
+           AND (a.nsfw IS NULL OR a.nsfw = 'white')
+           AND NOT EXISTS (SELECT 1 FROM list_entry le
+                            WHERE le.user_id = %(uid)s AND le.mal_id = a.mal_id)
+           AND NOT EXISTS (SELECT 1 FROM feedback fb
+                            WHERE fb.user_id = %(uid)s AND fb.mal_id = a.mal_id
+                              AND fb.action IN ('not_interested', 'hidden', 'seen_it'))
+    ),
+    chain AS (
+        SELECT b.mal_id AS target, r.dst AS mal_id, 1 AS depth
+          FROM base b JOIN relation r ON r.src = b.mal_id
+         WHERE r.relation_type = 'prequel' AND r.dst <> b.mal_id
+        UNION
+        SELECT c.target, r.dst, c.depth + 1
+          FROM chain c
+          JOIN relation r ON r.src = c.mal_id AND r.relation_type = 'prequel'
+         WHERE c.depth < 12 AND r.dst <> c.target
+    ),
+    missing AS (
+        SELECT DISTINCT c.target, c.mal_id, le.status,
+               EXISTS (SELECT 1 FROM feedback fb
+                        WHERE fb.user_id = %(uid)s AND fb.mal_id = c.mal_id
+                          AND fb.action = 'seen_it')
+               OR EXISTS (SELECT 1 FROM relation r
+                           WHERE r.src = c.mal_id
+                             AND r.relation_type IN ('parent_story', 'full_story')) AS skip
+          FROM chain c
+          JOIN anime a ON a.mal_id = c.mal_id
+          LEFT JOIN list_entry le ON le.user_id = %(uid)s AND le.mal_id = c.mal_id
+         WHERE le.status IS DISTINCT FROM 'completed'
+           AND format_class(a.media_type) = 'main'
+    )
+    SELECT b.mal_id, coalesce(f.franchise_id, b.mal_id) AS franchise_id, b.title,
+           b.mal_mean, b.mal_popularity, s.mal_id AS start_id, s.title AS start_title,
+           s.mal_mean AS start_mean, s.mal_popularity AS start_popularity
+      FROM base b
+      LEFT JOIN franchise f ON f.mal_id = b.mal_id
+      LEFT JOIN LATERAL (
+          SELECT a.mal_id, a.title, a.mal_mean, a.mal_popularity
+            FROM missing m JOIN anime a ON a.mal_id = m.mal_id
+           WHERE m.target = b.mal_id AND NOT m.skip
+           ORDER BY a.start_date NULLS LAST, a.mal_id
+           LIMIT 1) s ON true
+     WHERE EXISTS (SELECT 1 FROM missing m WHERE m.target = b.mal_id)
+       AND NOT EXISTS (SELECT 1 FROM missing m
+                        WHERE m.target = b.mal_id AND m.status = 'dropped')
+     ORDER BY b.mal_id
+"""
 RETRIEVE_KEYS = ("mal_id", "franchise_id", "title", "mal_mean", "mal_popularity",
                  "known_franchise", "format_class")              # rank.RETRIEVE_SQL's
 SEASON_KEYS = RETRIEVE_KEYS[:5]                                 # THIS_SEASON_SQL's
@@ -391,27 +461,75 @@ class Eligible:
 
 def _this_season(user_id: int, model: Model, spec: SurfaceSpec, limit: int,
                  eligible: Eligible | None = None
-                 ) -> tuple[list[Candidate], list[Candidate], list[Candidate]]:
+                 ) -> tuple[list[Candidate], list[Candidate], list[Candidate], dict[int, dict]]:
     """This season's titles plus anything still airing that began within
     AIRING_WINDOW - a second cour carries over the season boundary, and in a
     season's first weeks few new shows have the ratings to qualify yet
     (2026-10-03: three days into fall the tab held one title while 41 summer
-    shows were still airing). The window keeps out decade-long runners."""
+    shows were still airing). The window keeps out decade-long runners.
+
+    And the airing later seasons of a series the user has not reached
+    (season_sequels): each in the place of where the series starts for them,
+    scored as that title. The last return maps such a title to the airing one
+    it stands for (as_sequels puts it back after the reasons)."""
+    year, season = _current_season()
     if eligible is not None:
         rows = eligible.this_season(spec.min_scorers, spec.formats)
     else:
-        year, season = _current_season()
         rows = query(THIS_SEASON_SQL, (user_id, spec.min_scorers, spec.formats, year, season,
                                        AIRING_WINDOW))
     drop, gone = derived_ids(), dismissed_franchises(user_id)
     rows = [r for r in rows if r["mal_id"] not in drop and r["franchise_id"] not in gone]
+    rows, alias = season_sequels(user_id, spec, rows, drop, gone, year, season)
     if not rows:
-        return [], [], []
+        return [], [], [], {}
     pool = score_candidates(user_id, model, rows, shortlist=limit * 4)
     seen: list[Candidate] = []
     return pool, rerank(pool, spec.novelty, spec.diversity_weight, limit,
                         considered=seen, profile=genre_profile(user_id),
-                        adjust=passed_over(user_id)), seen
+                        adjust=passed_over(user_id)), seen, alias
+
+
+def season_sequels(user_id: int, spec: SurfaceSpec, rows: list[dict], drop: frozenset[int],
+                   gone: set[int], year: int, season: str) -> tuple[list[dict], dict[int, dict]]:
+    """`rows` plus This Season's airing later seasons (SEASON_SEQUELS_SQL).
+    Each is scored as the title the series starts with for this user: the
+    model's prediction for a third season is what someone who watched the
+    first two would give it - only those rate it - not what this user would
+    make of the series. One per starting title (the best known), none whose
+    start is airing itself or already in `rows`; a sequel with nothing left
+    to start from (the rest marked seen) is an ordinary row."""
+    have = {r["mal_id"] for r in rows}
+    found = query(SEASON_SEQUELS_SQL, {"uid": user_id, "year": year, "season": season,
+                                       "window": AIRING_WINDOW, "formats": spec.formats,
+                                       "min_scorers": spec.min_scorers})
+    alias: dict[int, dict] = {}
+    extra: list[dict] = []
+    for r in sorted(found, key=lambda r: (r["mal_popularity"] or 99_999, r["mal_id"])):
+        if r["mal_id"] in drop or r["mal_id"] in have or r["franchise_id"] in gone:
+            continue
+        start = r["start_id"]
+        if start is None:
+            extra.append({k: r[k] for k in SEASON_KEYS})
+            have.add(r["mal_id"])
+        elif start not in have and start not in alias:
+            alias[start] = r
+            extra.append({"mal_id": start, "franchise_id": r["franchise_id"],
+                          "title": r["start_title"], "mal_mean": r["start_mean"],
+                          "mal_popularity": r["start_popularity"]})
+    return rows + extra, alias
+
+
+def as_sequels(cands: list[Candidate], alias: dict[int, dict]) -> None:
+    """The airing title back in the place of the one it was scored as
+    (season_sequels), in place, with where the series starts as its first
+    reason; score, order terms and the other reasons stay the start's."""
+    for c in cands:
+        r = alias.get(c.mal_id)
+        if r is None or any(x.get("kind") == "starts_with" for x in c.reasons):
+            continue
+        c.reasons.insert(0, {"kind": "starts_with", "mal_id": c.mal_id, "title": c.title})
+        c.mal_id, c.title = r["mal_id"], r["title"]
 
 
 _derived: dict = {"at": 0.0, "ids": frozenset()}
@@ -756,6 +874,7 @@ def build_surface(user_id: int, surface: str = "discover", limit: int = 50,
 
     pool: list[Candidate] | None = None
     seen: list[Candidate] = []
+    alias: dict[int, dict] = {}
     if surface == "next_up":
         cands = _continuations(user_id, model, limit, MAIN)
     elif surface == "side_stories":
@@ -765,7 +884,7 @@ def build_surface(user_id: int, surface: str = "discover", limit: int = 50,
     elif surface == "coming_soon":
         cands = _coming_soon(user_id, model, max(limit, 200))
     elif surface == "this_season":
-        pool, cands, seen = _this_season(user_id, model, spec, limit, eligible)
+        pool, cands, seen, alias = _this_season(user_id, model, spec, limit, eligible)
     elif surface == "hidden_gems":
         pool, cands, seen = _hidden_gems(user_id, model, spec, limit, eligible)
     else:
@@ -790,7 +909,7 @@ def build_surface(user_id: int, surface: str = "discover", limit: int = 50,
         from .recsys.ltr import context_for, surface_key
         learned = context_for(user_id, model, surface)
         pool = score_candidates(user_id, model, rows, long_model=long_model, mix=mix,
-                                learned=learned, **surface_key(surface))
+                                learned=learned, **surface_key(surface), **liked_key(surface))
         floor = settings().safe_bets_floor
         if surface == "safe_bets" and floor > -10 and hasattr(model, "baseline"):
             # a safe bet is one the current model expects the user to rate at
@@ -811,8 +930,9 @@ def build_surface(user_id: int, surface: str = "discover", limit: int = 50,
             # as shown only here
             gems = build_surface(user_id, "hidden_gems", limit=limit, model=model,
                                  run_id=run_id, persist=persist, log=False, eligible=eligible)
+            deep = deep_cut_ids()
             for g in gems:
-                if not any(r.get("kind") == "deep_cut" for r in g.reasons):
+                if g.mal_id in deep and not any(r.get("kind") == "deep_cut" for r in g.reasons):
                     g.reasons.append({"kind": "deep_cut"})
             cands = interleave(cands, gems, taken, every, limit, key=lambda c: c.mal_id)
 
@@ -834,6 +954,9 @@ def build_surface(user_id: int, surface: str = "discover", limit: int = 50,
     from .recsys.scorer import HybridScorer
     if surface not in ("next_up", "side_stories", "coming_soon"):
         attach_reasons(user_id, kept, _user_mean(user_id), model)
+        if alias:
+            # the same objects in both (rerank returns the pool's candidates)
+            as_sequels(list({id(c): c for c in kept + cands}.values()), alias)
     elif isinstance(model, HybridScorer):
         # continuations already carry their own "continues X" reason; add the
         # model breakdown so the ordering within them is explainable too
@@ -881,12 +1004,12 @@ def save(user_id: int, surface: str, cands: list[Candidate], run_id: int | None,
         cur.executemany(
             "INSERT INTO rec_candidate (user_id, surface, mal_id, franchise_id, predicted,"
             " relevance_z, personal_share, novelty, base_rank, reasons, novelty_scale,"
-            " build_limit, shown, bonus, pop_bonus, risk)"
-            " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+            " build_limit, shown, bonus, pop_bonus, risk, learned, liked)"
+            " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
             [(user_id, surface, c_.mal_id, c_.franchise_id, c_.predicted, c_.relevance_z,
               c_.personal_share, c_.novelty, i, Jsonb(c_.reasons), float(nov_scale),
               len(cands) if pool is None else build_limit, c_.shown, c_.bonus, c_.pop_bonus,
-              c_.risk)
+              c_.risk, c_.learned, c_.liked)
              for i, c_ in enumerate(kept, 1)],
         )
         # the impression log behind `malrec learn-weights`: what a tab shows
@@ -937,11 +1060,15 @@ def read_surface(user_id: int, surface: str, limit: int = 30, offset: int = 0) -
 
 
 def with_likely(user_id: int, items: list[dict]) -> list[dict]:
-    """Adds the likely rating range and the chance of a 9+ to each item."""
+    """Adds the likely rating range and the chance of a 9+ to each item, and
+    reads the stored reasons as of today (current_reasons)."""
     from .uncertainty import band, user_quantiles
     q = user_quantiles(user_id)
+    deep = deep_cut_ids()
     for it in items:
         it["likely"] = band(it.get("predicted_score"), q)
+        if "reasons" in it:
+            it["reasons"] = current_reasons(it["reasons"], it["mal_id"], deep)
     return items
 
 
@@ -1058,6 +1185,17 @@ def _reranked(user_id: int, surface: str, rows: list[dict], filters: Filters,
     return [(by_id[c.mal_id], c.final) for c in ranked]
 
 
+def current_reasons(reasons: list[dict] | None, mal_id: int,
+                    deep: frozenset[int]) -> list[dict] | None:
+    """A stored card's reasons as of today: the deep-cut flag only while the
+    title is one (popularity.deep_cut_ids) - a list built before the rule
+    changed, or a gem that has since begun airing a new season, says so no
+    longer without a rebuild."""
+    if not reasons or mal_id in deep:
+        return reasons
+    return [x for x in reasons if x.get("kind") != "deep_cut"]
+
+
 def read_ranked(user_id: int, surface: str, limit: int = 30, offset: int = 0,
                 filters: Filters | None = None) -> list[dict]:
     """The surface narrowed by filters, re-ranked the way it was built.
@@ -1081,8 +1219,10 @@ def read_ranked(user_id: int, surface: str, limit: int = 30, offset: int = 0,
         gems = _reranked(user_id, "hidden_gems",
                          _readable(query(CAND_SQL, (user_id, "hidden_gems")), "hidden_gems",
                                    filters), filters, offset + limit)
+        deep = deep_cut_ids()
         for r, _ in gems:
-            if not any(x.get("kind") == "deep_cut" for x in (r["reasons"] or [])):
+            if (r["mal_id"] in deep
+                    and not any(x.get("kind") == "deep_cut" for x in (r["reasons"] or []))):
                 r["reasons"] = [*(r["reasons"] or []), {"kind": "deep_cut"}]
         taken = {r["mal_id"] for r in query(
             "SELECT mal_id FROM recommendation WHERE user_id=%s AND surface='safe_bets'",

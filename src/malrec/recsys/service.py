@@ -14,6 +14,7 @@ import datetime as dt
 import itertools
 import logging
 import math
+import os
 import threading
 import time
 from collections import defaultdict
@@ -45,7 +46,9 @@ log = logging.getLogger(__name__)
 
 STORE_TTL = 600.0
 _lock = threading.Lock()
-_cache: dict = {"global": None, "global_id": None, "store": None, "store_at": 0.0}
+_load_lock = threading.Lock()       # the first load: one, the others wait for it
+_cache: dict = {"global": None, "global_id": None, "store": None, "store_at": 0.0,
+                "reloading": False}
 
 
 # ------------------------------------------------------------------- data --
@@ -414,16 +417,57 @@ def activate_global(gid: int) -> None:
 
 
 def item_store() -> ItemStore:
+    """The catalogue in memory. Past STORE_TTL the one held keeps serving
+    while a background thread loads the next: the load takes 1.5 to 5 s on
+    the live catalogue (2026-12-05, pg_stat_statements: the catalogue query
+    0.66 s on average and up to 1.8, the tag vectors up to 3.2), and the
+    request that met an expired store used to wait for all of it, every ten
+    minutes, holding the lock every other request waits on."""
     with _lock:
-        if _cache["store"] is None or time.time() - _cache["store_at"] > STORE_TTL:
-            _cache["store"] = ItemStore.load()
+        store = _cache["store"]
+        if store is not None:
+            if time.time() - _cache["store_at"] > STORE_TTL and not _cache["reloading"]:
+                _cache["reloading"] = True
+                threading.Thread(target=_reload_store, daemon=True, name="item-store").start()
+            return store
+    with _load_lock:
+        with _lock:
+            if _cache["store"] is not None:
+                return _cache["store"]
+        store = ItemStore.load()
+        with _lock:
+            _cache["store"], _cache["store_at"] = store, time.time()
+        return store
+
+
+def _reload_store() -> None:
+    try:
+        store = ItemStore.load()
+        with _lock:
+            _cache["store"], _cache["store_at"] = store, time.time()
+    except Exception:                       # the old one serves; another try in STORE_TTL
+        log.exception("item store reload failed")
+        with _lock:
             _cache["store_at"] = time.time()
-        return _cache["store"]
+    finally:
+        with _lock:
+            _cache["reloading"] = False
 
 
 def invalidate() -> None:
     with _lock:
         _cache.update({"global": None, "global_id": None, "store": None, "store_at": 0.0})
+
+
+def _after_fork() -> None:
+    """A forked child (recsys/parallel.py) gets fresh locks: one held by the
+    parent's reload thread at the fork would never be released there."""
+    global _lock, _load_lock
+    _lock, _load_lock = threading.Lock(), threading.Lock()
+    _cache["reloading"] = False
+
+
+os.register_at_fork(after_in_child=_after_fork)
 
 
 # ------------------------------------------------------------- user model --
