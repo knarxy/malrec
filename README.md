@@ -31,10 +31,9 @@ rate highly and goes looking for the rest.
 | | |
 |---|---|
 | 🎯 **Safe Bets** | Strong matches backed by your own ratings, not just hype |
-| 🧭 **Discover** | Good fits a step further from the obvious |
-| 💎 **Hidden Gems** | Lesser-known titles that fit your taste |
+| 🧭 **Discover** | Good fits you would hardly find on your own, with a 💎 hidden gem in every third slot |
+| 📺 **This Season** | What's airing right now, ranked for you, new seasons of series you haven't started included ("Start with ...") |
 | ⏭️ **Next Up** | The next season of the shows you finished and liked |
-| 📺 **This Season** | What's airing right now, ranked for you |
 | 📅 **Coming Soon** | Announced sequels and films from franchises you love |
 | 📋 **Plan to Watch** | Your own Plan to Watch, ranked by how much you'll likely enjoy each |
 | 🎁 **Side Stories** | OVAs and specials from series you already know |

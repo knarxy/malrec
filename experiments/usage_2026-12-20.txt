@@ -1,0 +1,263 @@
+How the app is used, and what the report says (production, read-only, 2026-12-20; 16 approved
+accounts, events logged since 2026-10-09). Queries: experiments/usage_2026-12-20.sql. The
+report: `malrec report` in the lab with LEARNING_SINCE=2026-12-05 (the live setting is still
+2026-11-09). Periods: P1 2026-10-09..11-08 (the period of usage_2026-11-08.txt), P2
+11-09..12-04, P3 12-05..12-20 (since Safe Bets by "liked" was deployed). No account names; no
+per-account rows, since list sizes and sign-up dates could identify a public MAL profile.
+
+
+== 1. event kinds per period
+     period      |     kind     | events | accounts | account_days 
+-----------------+--------------+--------+----------+--------------
+ P1 10-09..11-08 | app_open     |    220 |       12 |           75
+ P1 10-09..11-08 | card_seen    |   4758 |       12 |           75
+ P1 10-09..11-08 | details_open |    309 |        9 |           40
+ P1 10-09..11-08 | tab_view     |    443 |       12 |           77
+ P2 11-09..12-04 | app_open     |     57 |        4 |           32
+ P2 11-09..12-04 | card_seen    |   1216 |        4 |           33
+ P2 11-09..12-04 | details_open |     68 |        2 |           13
+ P2 11-09..12-04 | tab_view     |    118 |        4 |           33
+ P3 12-05..12-20 | app_open     |     38 |        6 |           19
+ P3 12-05..12-20 | card_seen    |   1220 |        6 |           23
+ P3 12-05..12-20 | details_open |     41 |        6 |           12
+ P3 12-05..12-20 | tab_view     |     81 |        6 |           20
+
+
+== 2. cards seen per tab (accounts, account-days, titles, median and p90 rank seen)
+ p  |    surface    | accounts | account_days | titles_seen | median_rank | p90_rank 
+----+---------------+----------+--------------+-------------+-------------+----------
+ P1 | safe_bets     |       12 |           73 |         750 |          14 |     34.0
+ P1 | plan_to_watch |        8 |           34 |         212 |        15.5 |     34.0
+ P1 | hidden_gems   |       10 |           33 |         256 |         9.5 |     33.3
+ P1 | discover      |       10 |           31 |         368 |          13 |     35.0
+ P1 | next_up       |        9 |           20 |         118 |           7 |     25.9
+ P1 | this_season   |        7 |           19 |         141 |          11 |     29.0
+ P1 | coming_soon   |        7 |           17 |          95 |           6 |     25.9
+ P1 | side_stories  |        7 |           16 |         114 |          10 |     33.0
+ P2 | safe_bets     |        4 |           31 |         170 |          15 |     35.0
+ P2 | plan_to_watch |        2 |           19 |          89 |        14.5 |     35.0
+ P2 | this_season   |        2 |            7 |          65 |        12.5 |     28.1
+ P2 | discover      |        3 |            7 |         126 |          14 |     36.0
+ P2 | coming_soon   |        2 |            6 |          13 |         3.5 |      7.1
+ P2 | side_stories  |        2 |            5 |          44 |          12 |     34.4
+ P2 | next_up       |        3 |            5 |          23 |           3 |      7.2
+ P3 | safe_bets     |        6 |           20 |         224 |          12 |     33.0
+ P3 | plan_to_watch |        3 |           12 |         129 |          16 |     36.0
+ P3 | discover      |        5 |            7 |         190 |          20 |     35.4
+ P3 | this_season   |        3 |            5 |          69 |          12 |     27.8
+ P3 | next_up       |        4 |            4 |          21 |           4 |      8.0
+ P3 | coming_soon   |        3 |            4 |          16 |           3 |      8.3
+ P3 | side_stories  |        2 |            3 |          26 |          27 |     37.4
+
+
+== 3. tab use per tab (account-days with any event on that surface)
+    surface    | p1_account_days | p2_account_days | p3_account_days | accounts_since_11_09 
+---------------+-----------------+-----------------+-----------------+----------------------
+ safe_bets     |              76 |              32 |              20 |                    6
+ plan_to_watch |              37 |              19 |              13 |                    4
+ discover      |              33 |               8 |               9 |                    5
+ hidden_gems   |              33 |               0 |               0 |                    0
+ next_up       |              22 |               5 |               4 |                    4
+ coming_soon   |              21 |               6 |               4 |                    3
+ this_season   |              20 |               7 |               5 |                    3
+ side_stories  |              17 |               5 |               3 |                    2
+ search        |               6 |               7 |               2 |                    3
+ tag           |               3 |               1 |               0 |                    1
+
+
+== 4. details opened per tab
+    surface    | p1_titles | p2_titles | p3_titles 
+---------------+-----------+-----------+-----------
+ safe_bets     |       128 |        14 |         9
+ plan_to_watch |        43 |         2 |         5
+ search        |        35 |        28 |         3
+ discover      |        27 |         8 |        13
+ hidden_gems   |        25 |         0 |         0
+ side_stories  |        15 |         6 |         4
+ next_up       |         8 |         2 |         1
+ this_season   |         8 |         4 |         6
+ tag           |         5 |         1 |         0
+ coming_soon   |         5 |         3 |         0
+
+
+== 5. feedback actions per period
+ p  |     action     | n  | accounts 
+----+----------------+----+----------
+ P1 | queued         | 84 |        6
+ P1 | not_interested | 73 |        7
+ P1 | rated          | 70 |        5
+ P1 | quiz_unseen    | 31 |        1
+ P1 | quiz_skip      | 30 |        1
+ P1 | unqueued       |  4 |        3
+ P2 | queued         | 13 |        1
+ P2 | not_interested |  7 |        2
+ P2 | unqueued       |  5 |        2
+ P2 | rated          |  1 |        1
+ P3 | rated          |  8 |        3
+ P3 | queued         |  6 |        1
+ P3 | not_interested |  3 |        1
+
+
+== 6. actions on titles seen, by the tab they were last seen in before the action (P1 vs since 11-09)
+       seen_in        |     action     | p1 | since_11_09 
+----------------------+----------------+----+-------------
+ (not seen on a card) | rated          | 26 |           3
+ (not seen on a card) | queued         | 15 |           0
+ (not seen on a card) | not_interested | 11 |           0
+ coming_soon          | queued         |  8 |           3
+ discover             | queued         | 17 |          13
+ discover             | not_interested |  5 |           5
+ discover             | rated          |  3 |           2
+ hidden_gems          | queued         | 18 |           0
+ hidden_gems          | not_interested |  9 |           0
+ hidden_gems          | rated          |  4 |           0
+ next_up              | not_interested |  1 |           2
+ next_up              | queued         |  1 |           0
+ plan_to_watch        | rated          |  2 |           1
+ plan_to_watch        | not_interested |  2 |           1
+ plan_to_watch        | unqueued       |  2 |           5
+ safe_bets            | not_interested | 42 |           2
+ safe_bets            | rated          | 31 |           3
+ safe_bets            | queued         | 20 |           3
+ safe_bets            | unqueued       |  1 |           0
+ side_stories         | rated          |  3 |           0
+ side_stories         | not_interested |  2 |           0
+ side_stories         | queued         |  1 |           0
+ side_stories         | unqueued       |  1 |           0
+ this_season          | queued         |  4 |           0
+ this_season          | not_interested |  1 |           0
+ this_season          | rated          |  1 |           0
+
+
+== 7. titles seen on Safe Bets / Discover by first reaction after being seen, P1 vs since 11-09
+      p      |   surface   |     action     | titles | accounts | median_pop_rank | median_year | mean_mal_score 
+-------------+-------------+----------------+--------+----------+-----------------+-------------+----------------
+ P1          | discover    | (none)         |    324 |       10 |          1720.5 |        2021 |           7.77
+ P1          | discover    | queued         |     30 |        1 |          1161.5 |      2015.5 |           7.83
+ P1          | discover    | not_interested |     10 |        3 |            1310 |      2013.5 |           7.68
+ P1          | discover    | rated          |      3 |        1 |             481 |        2006 |           8.26
+ P1          | discover    | unqueued       |      1 |        1 |             997 |        2008 |           8.07
+ P1          | hidden_gems | (none)         |    209 |       10 |            2403 |        2024 |           7.87
+ P1          | hidden_gems | queued         |     30 |        2 |          2537.5 |        2025 |           7.87
+ P1          | hidden_gems | not_interested |     12 |        4 |          2257.5 |        2019 |           7.88
+ P1          | hidden_gems | rated          |      5 |        2 |            1644 |        2003 |           7.71
+ P1          | safe_bets   | (none)         |    646 |       12 |           776.5 |        2019 |           8.05
+ P1          | safe_bets   | not_interested |     45 |        7 |             317 |        2018 |           8.26
+ P1          | safe_bets   | rated          |     32 |        5 |            93.5 |        2013 |           8.42
+ P1          | safe_bets   | queued         |     27 |        3 |            1170 |        2024 |           8.18
+ since 11-09 | discover    | (none)         |    198 |        5 |            1562 |      2012.5 |           7.80
+ since 11-09 | discover    | queued         |      5 |        1 |            1442 |        2018 |           7.88
+ since 11-09 | discover    | not_interested |      5 |        2 |             582 |        2016 |           8.04
+ since 11-09 | discover    | rated          |      2 |        1 |             212 |      2002.5 |           8.25
+ since 11-09 | safe_bets   | (none)         |    159 |        6 |             381 |        2017 |           8.01
+ since 11-09 | safe_bets   | rated          |      2 |        1 |           121.5 |      2000.5 |           8.10
+ since 11-09 | safe_bets   | not_interested |      1 |        1 |             113 |        2004 |           8.90
+
+
+== 8. accounts by sign-up cohort (events logged since 2026-10-09; no per-account rows, list sizes and dates could identify a MAL profile)
+      cohort      | accounts | no_visit_logged | one_or_two_days | three_days_or_more | active_last_14_days | median_active_days | actions 
+------------------+----------+-----------------+-----------------+--------------------+---------------------+--------------------+---------
+ 1 before logging |        5 |               2 |               1 |                  2 |                   2 |                  2 |     119
+ 2 forum wave     |        9 |               0 |               6 |                  3 |                   2 |                  2 |     149
+ 3 December       |        2 |               0 |               2 |                  0 |                   2 |                1.5 |       6
+
+
+== 9. first day in the app per account: what it did, and whether it came back
+   what    | accounts | saw_cards | mean_cards | mean_tabs | opened_details | acted | came_back | came_back_after_7d 
+-----------+----------+-----------+------------+-----------+----------------+-------+-----------+--------------------
+ first day |       14 |        14 |       81.4 |       5.1 |              7 |     8 |         9 |                  6
+
+
+== 10. new titles in the top 10 between consecutive visit days of an account (latest build at or before each visit)
+ p  |  surface  | visit_pairs | accounts | mean_gap_days | share_rebuilt | mean_new_in_top10 | pairs_nothing_new 
+----+-----------+-------------+----------+---------------+---------------+-------------------+-------------------
+ P1 | discover  |          66 |        8 |           1.7 |          0.80 |              2.62 |                19
+ P1 | safe_bets |          66 |        8 |           1.7 |          0.80 |              0.83 |                43
+ P2 | discover  |          34 |        4 |           2.7 |          0.74 |              2.32 |                12
+ P2 | safe_bets |          34 |        4 |           2.7 |          0.74 |              1.24 |                19
+ P3 | discover  |          21 |        5 |           3.7 |          0.86 |              2.00 |                 5
+ P3 | safe_bets |          21 |        5 |           3.7 |          0.86 |              1.00 |                 8
+
+
+== 11. weekly active accounts and how many of them were new that week
+     wk     | active | first_week | returning 
+------------+--------+------------+-----------
+ 2026-10-05 |      1 |          1 |         0
+ 2026-10-12 |      8 |          7 |         1
+ 2026-10-19 |     10 |          4 |         6
+ 2026-10-26 |      2 |          0 |         2
+ 2026-11-02 |      4 |          0 |         4
+ 2026-11-09 |      3 |          0 |         3
+ 2026-11-16 |      2 |          0 |         2
+ 2026-11-23 |      3 |          0 |         3
+ 2026-11-30 |      2 |          0 |         2
+ 2026-12-07 |      5 |          1 |         4
+ 2026-12-14 |      5 |          1 |         4
+
+
+== 12. top 10 per account: last build before 2026-12-05 vs first build from 2026-12-05 (built lists, every account)
+  surface  |  side  | accounts | median_of_med_pop | top300_share | median_year | last5y_share | mean_pred 
+-----------+--------+----------+-------------------+--------------+-------------+--------------+-----------
+ discover  | before |       14 |              1185 |         0.06 |        2023 |         0.53 |      7.44
+ discover  | after  |       14 |           1842.75 |         0.00 |        2025 |         0.59 |      7.46
+ safe_bets | before |       14 |             530.5 |         0.42 |     2019.75 |         0.50 |      8.02
+ safe_bets | after  |       14 |            593.75 |         0.43 |     2019.25 |         0.45 |      8.18
+
+
+== 13. the same builds: how many of the 10 stayed
+  surface  | accounts | mean_kept_of_10 
+-----------+----------+-----------------
+ discover  |       14 |             4.4
+ safe_bets |       14 |             7.5
+
+
+
+== malrec report, 2026-12-20 (LEARNING_SINCE=2026-12-05; the lab, about 2 minutes)
+
+lists: each tab's top 10 shown in the last 90 days, outcome within 28 days (rates over titles)
+     tab      | titles | added | liked | disliked | dismissed || seen cards: titles | added | dismissed
+ safe_bets    |    448 | .123  | .038  |   .045   |   .058    ||               912  | .073  |   .050
+ discover     |    901 | .043  | .007  |   .002   |   .017    ||               578  | .071  |   .024
+ hidden_gems  |    421 | .074  | .002  |   .000   |   .026    ||               256  | .133  |   .047
+ this_season  |    407 | .025  | .002  |   .000   |   .010    ||               190  | .021  |   .011
+ next_up      |    246 | .045  | .020  |   .004   |   .024    ||               133  | .030  |   .015
+(hidden_gems: until 2026-11-08, when it became every 3rd slot of Discover)
+
+since_change (cut 2026-12-05, top 10, 14-day windows, 14 accounts paired)
+ safe_bets    positive .059 -> .007, negative .074 -> .000 (paired -.043 / -.058, se .027)
+ discover     positive .037 -> .013, negative .016 -> .000 (paired -.012 / -.011)
+ this_season  positive .031 -> .000                        (paired -.040, se .018)
+ next_up      positive .036 -> .008, negative .022 -> .000 (paired -.024 / -.025)
+These count lists as built, for every account, active or not. "Before" holds October, when the
+forum wave was using the app; "after" holds two weeks in which 6 accounts visited. So the drop
+measures that accounts stopped visiting, not list quality.
+
+prospective check: 111 recommended titles rated after being shown, rank correlation .24
+(status passed). 53 of the 111 come from one account whose ratings ran about two points
+below the prediction (rho -.06, rmse 3.6); the other five accounts with 5+ pairs: .29 to .94.
+
+gate (rank correlation on each account's own newest ratings, 8 splits; 14 accounts with
+enough history): the model leads both simple baselines (MAL score; mean + item bias) for 9,
+is within .02 for 3, and behind for 2 (by .06, and .12 against the MAL score's .34).
+Population model 18 (18,806 lists); its 80 % ranges cover .78-.82 at every list size.
+
+Read:
+- Getting in works; coming back does not. All 16 sign-ups were approved and got their lists;
+  14 opened the app, and all 14 saw cards on their first day (81 on average, in 5 tabs); 10
+  reacted at some point. But 6 of the 9 forum-wave accounts (2026-10-12..21) used the app on
+  one or two days. Active accounts per week fell from 8-10 in mid October to 2-5, almost all
+  the same returning accounts; December brought two new sign-ups without any post.
+- The in-app data cannot judge a ranking change at this size: since 2026-12-05, 6 accounts,
+  23 account-days, 17 reactions. learn-weights (200 reactions from 8 accounts with both kinds)
+  and the report's since_change (see above) both starve.
+- What 2026-12-05 did, on every account's lists (section 12): Safe Bets' top 10 is predicted
+  higher (8.02 -> 8.18), as well known as before (42-43 % from MAL's 300 most popular) and a
+  little older (last five years 50 % -> 45 %). Discover's is far less known (top 300: 6 % ->
+  0 %; median popularity #1,185 -> #1,843) but newer (median year 2023 -> 2025, last five
+  years 53 % -> 59 %): the novelty weight rewards few list users, which new titles have.
+- Safe Bets is the most used tab. In P1 its reactions were mostly "Not for me" on popular
+  titles (median #317) and ratings of titles seen already (#94); what people queued from it
+  was newer and less known (#1,170). Since 11-09: 3 reactions on 162 seen titles.
+- Between two visit days Safe Bets' top 10 has about one new title (none in 8 of 21 visit
+  pairs since 12-05), Discover's about two. Intended for Safe Bets (passed over is off there),
+  but a returning user mostly finds what was there before.
