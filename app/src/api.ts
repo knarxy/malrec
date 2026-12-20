@@ -406,7 +406,7 @@ export const api = {
   authMe: () => req<AuthState>('/auth/me'),
 
   authConfig: () => req<{ redirect_uri: string | null; register_at: string;
-    operator_contact?: string | null }>('/auth/config'),
+    operator_contact?: string | null; open_signup?: boolean }>('/auth/config'),
   deleteMe: (confirm: string) =>
     req<{ deleted: boolean }>('/me', { method: 'DELETE', headers: CSRF, body: JSON.stringify({ confirm }) }),
 
@@ -448,6 +448,9 @@ export const api = {
 
   tag: (tag: string, user: string) =>
     req<TagTitles>(`/tag/${encodeURIComponent(tag)}?user=${encodeURIComponent(user)}`),
+  /** a seasonal shelf (malrec.seasonal), in a tag's shape */
+  shelf: (name: string, user: string, limit = 24) =>
+    req<TagTitles>(`/shelf/${encodeURIComponent(name)}?user=${encodeURIComponent(user)}&limit=${limit}`),
 
   learning: () => req<Learning>('/model/learning'),
   taste: (user: string) => req<TasteProfile>(`/profile/taste?user=${encodeURIComponent(user)}`),

@@ -352,21 +352,26 @@ def similar_titles(mal_id: int, limit: int) -> list[dict]:
     return [{**rows[m], "similarity": float(sim[i])} for m, i in zip(ids, top) if m in rows]
 
 
-TAG_UNLISTED_SQL = """
+# a title belongs to a tag's (or a shelf's) set through one of the tags, or
+# by its id (a shelf's hand-picked titles); a shelf also leaves some out
+_IN_SET = """(EXISTS (SELECT 1 FROM anime_tag t
+                  WHERE t.mal_id = a.mal_id AND t.tag = ANY(%(tags)s::text[]) AND t.rank >= %(r)s)
+          OR a.mal_id = ANY(%(ids)s::int[]))
+       AND NOT a.mal_id = ANY(%(skip)s::int[])
+       AND coalesce(a.mal_mean, 0) >= %(min_mean)s"""
+TAG_UNLISTED_SQL = f"""
     SELECT a.mal_id, a.title, a.title_en, a.media_type, a.season_year, a.mal_mean,
            a.picture_medium
       FROM eligible_candidates(%(u)s, %(n)s, false) c
-      JOIN anime_tag t ON t.mal_id = c.mal_id AND t.tag = %(tag)s AND t.rank >= %(r)s
       JOIN anime a ON a.mal_id = c.mal_id
-     WHERE c.format_class = 'main'
+     WHERE c.format_class = 'main' AND {_IN_SET}
 """
-TAG_LISTED_SQL = """
+TAG_LISTED_SQL = f"""
     SELECT a.mal_id, a.title, a.title_en, a.media_type, a.season_year, a.mal_mean,
            a.picture_medium, le.status AS list_status, le.score AS list_score
       FROM list_entry le
-      JOIN anime_tag t ON t.mal_id = le.mal_id AND t.tag = %(tag)s AND t.rank >= %(r)s
       JOIN anime a ON a.mal_id = le.mal_id
-     WHERE le.user_id = %(u)s
+     WHERE le.user_id = %(u)s AND {_IN_SET}
      ORDER BY le.score DESC NULLS LAST, a.mal_num_list_users DESC NULLS LAST
 """
 
@@ -376,13 +381,38 @@ def tag_titles(tag: str, v: Approved, user: str | None = None,
                limit: int = Query(40, ge=1, le=100)) -> dict:
     """A tag's titles: the ones not on the list best predicted first, and the
     list's own - "where can I find all the yandere shows?"."""
+    out = _set_titles(target_user(v, user), [tag], [], limit)
+    if out is None:
+        raise HTTPException(404, "unknown tag")
+    return {"tag": tag, **out}
+
+
+@app.get("/shelf/{name}", dependencies=[rate_limit("tag", 60, 60)])
+def shelf_titles(name: str, v: Approved, user: str | None = None,
+                 limit: int = Query(40, ge=1, le=100)) -> dict:
+    """A seasonal shelf (malrec.seasonal): its tags' titles and its hand-picked
+    ones, in the same shape as a tag's."""
+    from .seasonal import SHELVES
+    if name not in SHELVES:
+        raise HTTPException(404, "unknown shelf")
+    sh = SHELVES[name]
+    out = _set_titles(target_user(v, user), list(sh.tags), list(sh.picks), limit,
+                      skip=list(sh.skip), min_mean=sh.min_mean)
+    return {"tag": name, **(out or {"unlisted": 0, "titles": [], "yours": [], "yours_total": 0})}
+
+
+def _set_titles(uid: int, tags: list[str], ids: list[int], limit: int,
+                skip: list[int] | None = None, min_mean: float = 0.0) -> dict | None:
+    """The titles of a set (tags and ids, less `skip` and anything MAL rates
+    below `min_mean`): the ones not on the list best predicted first, and the
+    list's own. None when the set is empty."""
     from .taste import TAG_RANK_MIN
     from .uncertainty import band, user_quantiles
-    uid = target_user(v, user)
-    args = {"u": uid, "tag": tag, "r": TAG_RANK_MIN, "n": SPECS["hidden_gems"].min_scorers}
+    args = {"u": uid, "tags": tags, "ids": ids, "skip": skip or [], "min_mean": min_mean,
+            "r": TAG_RANK_MIN, "n": SPECS["hidden_gems"].min_scorers}
     rows, yours = query(TAG_UNLISTED_SQL, args), query(TAG_LISTED_SQL, args)
     if not rows and not yours:
-        raise HTTPException(404, "unknown tag")
+        return None
     try:
         model, _ = cached_model(uid)
     except ValueError:
@@ -396,7 +426,7 @@ def tag_titles(tag: str, v: Approved, user: str | None = None,
         rows.sort(key=lambda r: -(r["predicted_score"] or 0.0))
     else:
         rows.sort(key=lambda r: -(r["mal_mean"] or 0.0))
-    return {"tag": tag, "unlisted": len(rows), "titles": rows[:limit], "yours": yours[:limit],
+    return {"unlisted": len(rows), "titles": rows[:limit], "yours": yours[:limit],
             "yours_total": len(yours)}
 
 

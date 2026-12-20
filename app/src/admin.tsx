@@ -6,6 +6,7 @@ import {
   api, ApiError, type AdminSystem, type AdminUser, type PendingUser, type UsageFunnel,
 } from './api'
 import { useI18n } from './i18n'
+import { SantaHat, Snow } from './snow'
 
 type Tab = 'users' | 'usage' | 'system' | 'report' | 'log'
 
@@ -37,8 +38,9 @@ export function Admin({ onClose }: { onClose: () => void }) {
   return (
     <>
       <header className="topbar">
+        <Snow />
         <div className="wrap topbar-inner">
-          <span className="brand">mal<span>rec</span><span className="brand-suffix">&nbsp;· {t('adm.title')}</span></span>
+          <span className="brand"><SantaHat />mal<span>rec</span><span className="brand-suffix">&nbsp;· {t('adm.title')}</span></span>
           <span className="spacer" />
           <button style={{ whiteSpace: 'nowrap' }} onClick={onClose}>{t('adm.back')}</button>
         </div>

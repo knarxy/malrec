@@ -412,6 +412,20 @@ def test_auto_approval_fills_the_free_slots_then_stops(accounts, monkeypatch):
             execute("DELETE FROM app_user WHERE mal_username=%s", (n,))
 
 
+@pytest.mark.parametrize("limit, approved, expected", [
+    (0, 0, False),        # off: every new account waits
+    (50, 16, True),       # free slots
+    (50, 50, False),      # all taken
+])
+def test_the_sign_in_page_learns_whether_a_new_account_gets_in_at_once(
+        monkeypatch, limit, approved, expected):
+    monkeypatch.setattr(settings(), "auto_approve_limit", limit)
+    monkeypatch.setattr(auth, "scalar", lambda sql, *a: approved)
+    cfg = auth.auth_config()
+    assert cfg["open_signup"] is expected
+    assert isinstance(cfg["open_signup"], bool)      # a yes or no, never a count
+
+
 def test_admin_sees_each_accounts_latest_action(monkeypatch):
     """Newest of in-app actions and the manual sync, plus 7-day counts."""
     from malrec import admin

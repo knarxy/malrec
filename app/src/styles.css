@@ -28,6 +28,10 @@
   --bad-bg: #fbeaec;
   --bad-line: #ecc0c6;
   --notice-bg: #e8eef9;
+  --snow: #8299c2;
+  --hat: #cf2a3d;
+  --hat-fur: #ffffff;
+  --hat-line: #c5ccd6;
   --high-bg: #e8eef9;
   --high-line: #c7d5f0;
   --low: #c47a2c;
@@ -68,6 +72,10 @@
     --bad-bg: #3a1f24;
     --bad-line: #6b2f38;
     --notice-bg: #1f2633;
+    --snow: #dfe6f3;
+    --hat: #e24a5c;
+    --hat-fur: #eef1f5;
+    --hat-line: #eef1f5;
     --high-bg: #1f2633;
     --high-line: #34425e;
     --low: #d08a43;
@@ -105,6 +113,10 @@
   --bad-bg: #3a1f24;
   --bad-line: #6b2f38;
   --notice-bg: #1f2633;
+  --snow: #dfe6f3;
+  --hat: #e24a5c;
+  --hat-fur: #eef1f5;
+  --hat-line: #eef1f5;
   --high-bg: #1f2633;
   --high-line: #34425e;
   --low: #d08a43;
@@ -268,6 +280,84 @@ img.avatar { object-fit: cover; background: var(--surface-2); }
 .brand > span { color: var(--text); }
 .brand-mark { flex: none; display: block; margin-right: 10px; }
 .topbar .spacer { flex: 1; }
+
+/* winter (snow.tsx): flakes drifting through the bar, December to February.
+   z-index -1 inside the bar's own stacking context (sticky, z-index 20) puts
+   them above its background and below everything in it. */
+.snow { position: absolute; inset: 0; overflow: hidden; pointer-events: none; z-index: -1; }
+.snow i {
+  position: absolute; top: -6px; border-radius: 50%;
+  background: var(--snow); opacity: 0;
+  animation: snow-fall linear infinite;
+}
+@keyframes snow-fall {
+  0%   { transform: translate3d(0, 0, 0); opacity: 0; }
+  12%  { opacity: var(--o, 0.7); }
+  50%  { transform: translate3d(var(--sway, 8px), 34px, 0); }
+  88%  { opacity: var(--o, 0.7); }
+  100% { transform: translate3d(0, 70px, 0); opacity: 0; }
+}
+@media (max-width: 720px) { .snow i:nth-child(2n) { display: none; } }
+@media (prefers-reduced-motion: reduce) { .snow { display: none; } }
+/* the Santa hat (snow.tsx), 1-26 December: no room taken, tilted onto the
+   brand's first letter or mark, sized with the brand's font */
+.santa-hat { position: relative; width: 0; height: 0; align-self: flex-start; }
+.santa-hat svg {
+  position: absolute; left: -0.3em; top: -0.05em; width: 0.95em; height: auto;
+  transform: rotate(-16deg); pointer-events: none;
+}
+
+/* the winter shelf (shelf.tsx): a row of its own under the tabs, opening
+   into a strip of posters that scrolls sideways */
+.shelf-row { margin-top: 10px; }
+.shelf-chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  white-space: nowrap; padding: 6px 12px; min-height: 36px; border-radius: 18px;
+  background: var(--notice-bg); border: 1px solid var(--line); color: var(--accent);
+  font-weight: 600; font-size: 14px;
+}
+.shelf-chip:hover:not(:disabled) { background: var(--notice-bg); border-color: var(--accent); }
+.shelf {
+  margin-top: 8px; padding: 12px 14px 6px;
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
+}
+.shelf > .surface-note { margin: 0 0 10px; font-size: 14px; }
+.shelf-strip-wrap { position: relative; }
+.shelf-strip {
+  display: flex; gap: 12px; overflow-x: auto; overscroll-behavior-x: contain;
+  scroll-snap-type: x proximity; scrollbar-width: thin; padding: 2px 2px 10px;
+}
+.shelf-item {
+  flex: 0 0 136px; scroll-snap-align: start;
+  display: flex; flex-direction: column; gap: 3px; text-align: left;
+  padding: 0; background: none; border: 0; border-radius: 0; color: var(--text);
+}
+.shelf-item:hover:not(:disabled) { background: none; }
+.shelf-item:hover .shelf-title { color: var(--accent); }
+.shelf-item img, .shelf-noimg {
+  display: block; width: 136px; height: 194px; object-fit: cover;
+  border: 1px solid var(--line-soft); border-radius: 3px; background: var(--surface-2);
+}
+.shelf-item.skeleton { height: 240px; }
+.shelf-title {
+  margin-top: 4px; font-size: 13.5px; font-weight: 600; line-height: 1.25;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.shelf-sub { font-size: 12.5px; font-weight: 400; color: var(--muted); }
+.shelf-sub b { color: var(--accent); font-weight: 700; }
+.shelf-arrow {
+  position: absolute; top: 78px; z-index: 2; width: 38px; height: 38px; padding: 0;
+  border-radius: 50%; font-size: 24px; line-height: 1;
+  background: var(--surface); border: 1px solid var(--line); box-shadow: var(--shadow);
+}
+.shelf-arrow.prev { left: -6px; }
+.shelf-arrow.next { right: -6px; }
+@media (hover: none) { .shelf-arrow { display: none; } }
+@media (max-width: 720px) {
+  .shelf { margin-inline: -16px; border-inline: 0; border-radius: 0; padding-inline: 16px; }
+  .shelf-item { flex-basis: 116px; }
+  .shelf-item img, .shelf-noimg { width: 116px; height: 166px; }
+}
 .who { color: var(--muted); font-size: 13.5px; }
 .who b { color: var(--text); font-weight: 600; }
 

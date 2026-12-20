@@ -27,7 +27,8 @@ from .surfaces import SURFACES
 router = APIRouter()
 
 KINDS = ("app_open", "tab_view", "card_seen", "details_open")
-PLACES = frozenset(SURFACES) | {"search", "tag", ""}
+# where a title was opened from: a tab, the search, a tag, a seasonal shelf
+PLACES = frozenset(SURFACES) | {"search", "tag", "winter", ""}
 KEEP_DAYS = 180
 MAX_BATCH = 60
 

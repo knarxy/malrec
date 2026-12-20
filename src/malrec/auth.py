@@ -458,6 +458,15 @@ def _auto_approve(uid: int) -> int | None:
     return limit - n - 1
 
 
+def signup_open() -> bool:
+    """Whether a new account would get in at once: AUTO_APPROVE_LIMIT has a
+    free slot (_auto_approve). Without one it waits for the admin."""
+    limit = settings().auto_approve_limit
+    if limit <= 0:
+        return False
+    return (scalar("SELECT count(*) FROM app_user WHERE status='approved'") or 0) < limit
+
+
 @router.get("/auth/config")
 def auth_config() -> dict:
     """What the app needs to explain a sign-in problem: the callback URL that
@@ -466,7 +475,10 @@ def auth_config() -> dict:
     return {"redirect_uri": cfg.mal_redirect_uri or None,
             "register_at": "https://myanimelist.net/apiconfig",
             # shown on the privacy page as the way to reach the operator
-            "operator_contact": cfg.operator_contact or None}
+            "operator_contact": cfg.operator_contact or None,
+            # the sign-in page says "in right away" or "approved by hand";
+            # a yes or no only, not how many accounts there are
+            "open_signup": signup_open()}
 
 
 @router.get("/auth/me")

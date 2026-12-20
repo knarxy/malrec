@@ -4,6 +4,7 @@
 import { type ReactNode, useEffect, useState } from 'react'
 import { api, ApiError, type AuthState } from './api'
 import { useI18n } from './i18n'
+import { SantaHat, Snow } from './snow'
 
 type Section = { h: string; p?: string[]; li?: string[] }
 
@@ -148,9 +149,10 @@ export function PrivacyPage({ onLang }: { onLang: (l: 'en' | 'de') => void }) {
   return (
     <>
       <header className="topbar">
+        <Snow />
         <div className="wrap topbar-inner">
           <a className="brand" href="/" style={{ textDecoration: 'none' }}>
-            mal<span>rec</span>
+            <SantaHat />mal<span>rec</span>
           </a>
           <span className="spacer" />
           <select className="lang" value={lang} aria-label={t('Language')}

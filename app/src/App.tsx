@@ -7,6 +7,7 @@ import {
   BrandMark, Card, Controls, Details, SearchBox, Skeletons, ThemeToggle,
 } from './components'
 import { ReasonLegend } from './explain'
+import { SantaHat, Snow, snowSeason } from './snow'
 import { setTheme } from './theme'
 import { track } from './usage'
 import { Admin, AdminBell } from './admin'
@@ -14,6 +15,7 @@ import { PrivacyPage } from './privacy'
 import { ProfilePage } from './profile'
 import { Quiz } from './quiz'
 import { OpenTag, TagPanel } from './tags'
+import { WinterShelf } from './shelf'
 import { captureTogetherToken, Together } from './together'
 import {
   I18nContext, initialLang, LANGS, makeT, translateLabel, useI18n, type Lang,
@@ -161,11 +163,17 @@ function Footer() {
 
 function SignIn({ authError, onLang }: { authError: string | null; onLang: (l: Lang) => void }) {
   const { t } = useI18n()
+  // "in right away" while AUTO_APPROVE_LIMIT has a free slot; nothing until
+  // known, so the line does not flip from one promise to the other
+  const [open, setOpen] = useState<boolean | null>(null)
+  useEffect(() => {
+    api.authConfig().then((c) => setOpen(c.open_signup ?? false)).catch(() => setOpen(false))
+  }, [])
   return (
     <div className="center">
       <div className="panel">
         <div style={{ display: 'flex', alignItems: 'center' }}>
-          <h1 className="brand" style={{ flex: 1, fontSize: 24 }}><BrandMark size={36} />mal<span>rec</span></h1>
+          <h1 className="brand" style={{ flex: 1, fontSize: 24 }}><SantaHat /><BrandMark size={36} />mal<span>rec</span></h1>
           <LangPicker onChange={onLang} />
         </div>
         <p className="sub">{t('tagline')}</p>
@@ -174,7 +182,11 @@ function SignIn({ authError, onLang }: { authError: string | null; onLang: (l: L
         </a>
         <p className="sub" style={{ margin: '10px 0 0', fontSize: 12.5 }}>{t('signin.benefit')}</p>
         {authError && <AuthErrorNotice code={authError} />}
-        <p className="sub" style={{ margin: '18px 0 0', fontSize: 13 }}>{t('signin.approval')}</p>
+        {open !== null && (
+          <p className="sub" style={{ margin: '18px 0 0', fontSize: 13 }}>
+            {t(open ? 'signin.open' : 'signin.approval')}
+          </p>
+        )}
         <p className="sub" style={{ margin: '12px 0 0', fontSize: 12.5 }}>
           <a href="/privacy">{t('privacy.link')}</a>
         </p>
@@ -556,7 +568,7 @@ function Main({ lang, setLangState }: { lang: Lang; setLangState: (l: Lang) => v
     return (
       <div className="center">
         <div className="panel" style={{ textAlign: 'center' }}>
-          <h1 className="brand" style={{ fontSize: 24, justifyContent: 'center' }}><BrandMark size={36} />mal<span>rec</span></h1>
+          <h1 className="brand" style={{ fontSize: 24, justifyContent: 'center' }}><SantaHat /><BrandMark size={36} />mal<span>rec</span></h1>
         </div>
       </div>
     )
@@ -576,7 +588,7 @@ function Main({ lang, setLangState }: { lang: Lang; setLangState: (l: Lang) => v
       return (
         <div className="center">
           <div className="panel" style={{ textAlign: 'center' }}>
-            <h1 className="brand" style={{ fontSize: 24, justifyContent: 'center' }}><BrandMark size={36} />mal<span>rec</span></h1>
+            <h1 className="brand" style={{ fontSize: 24, justifyContent: 'center' }}><SantaHat /><BrandMark size={36} />mal<span>rec</span></h1>
             <p className="sub" style={{ margin: 0 }}>{t('Checking {user}…', { user })}</p>
           </div>
         </div>
@@ -595,8 +607,9 @@ function Main({ lang, setLangState }: { lang: Lang; setLangState: (l: Lang) => v
   return (
     <OpenTag.Provider value={openTag}>
       <header className="topbar">
+        <Snow />
         <div className="wrap topbar-inner">
-          <span className="brand">mal<span>rec</span></span>
+          <span className="brand"><SantaHat />mal<span>rec</span></span>
           <SearchBox open={searchOpen} onClose={() => setSearchOpen(false)} onOpen={(id) => {
             api.animeFor(id, user).then((r) => openDetail(r, 'search')).catch(() => {})
           }} />
@@ -653,6 +666,11 @@ function Main({ lang, setLangState }: { lang: Lang; setLangState: (l: Lang) => v
             </button>
           ))}
         </nav>
+        {snowSeason() && (
+          <WinterShelf user={user} onOpen={(id) => {
+            api.animeFor(id, user).then((r) => openDetail(r, 'winter')).catch(() => {})
+          }} />
+        )}
 
         {authError && <AuthErrorNotice code={authError} />}
         {building && (
