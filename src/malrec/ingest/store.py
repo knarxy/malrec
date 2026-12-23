@@ -254,6 +254,8 @@ def leave_sample(cur, username: str) -> int:
     the hash of the name stays, marked excluded. Idempotent."""
     from .fullfetch import name_hash
     h = name_hash(username)
+    # the same lock first as fullfetch._store_list, which may be storing it
+    cur.execute("SELECT id FROM cf_user WHERE name_hash = %s FOR UPDATE", (h,))
     cur.execute("DELETE FROM cf_rating WHERE user_id IN"
                 " (SELECT id FROM cf_user WHERE name_hash = %s)", (h,))
     removed = cur.rowcount

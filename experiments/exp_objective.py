@@ -55,7 +55,7 @@ class Dump:
             z = np.load(p)
             self.cols = [str(c) for c in z["cols"]]
             F = z["F"]
-            for prefix in ("x-", "xn-"):            # exp_dump_extra.py, exp_next.py
+            for prefix in ("x-", "xn-"):            # extra columns a one-off script added
                 more = p.with_name(prefix + p.name)
                 if more.exists():
                     x = np.load(more)
@@ -375,7 +375,7 @@ SKILL = ("u_cv_r", "u_alpha", "u_lam")
 TIME = ("pop_then", "trend_then")
 FINE = ("start_days",)
 PLACE = ("item_pos", "item_pos_frac", "u_listed", "u_recent", "u_recent_new")
-CONTENT = ("tag_cos", "tag_knn", "tag_knn3", "src_share", "staff_lift")       # exp_dump_extra.py
+CONTENT = ("tag_cos", "tag_knn", "tag_knn3", "src_share", "staff_lift")       # x- columns
 PLANS = ("ptw_then", "ptw_trend")
 GROUPS = {"skill": SKILL, "time": TIME, "fine": FINE, "place": PLACE, "content": CONTENT,
           "plans": PLANS}

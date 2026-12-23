@@ -147,33 +147,20 @@ def sync_upcoming_cmd(rebuild: bool = typer.Option(True, help="rebuild every use
     typer.echo(json.dumps(out, indent=2, default=str))
 
 
-@sync_app.command("cf-refresh")
-def sync_cf_refresh(new_users: int = typer.Option(800),
-                    retire_days: int = typer.Option(365)) -> None:
-    """Rotate the population sample: add new users from recent discussion
-    replies, retire as many lists older than `retire_days`. Then run
-    `malrec population fit`. Meant to run about monthly."""
+@sync_app.command("sample")
+def sync_sample(requests: int = typer.Option(1000, help="MAL requests this turn may take"),
+                new: int = typer.Option(25, help="people who may join the sample"),
+                rps: float = typer.Option(None, help="MAL requests/s (default MAL_RPS)")
+                ) -> None:
+    """Keep the population sample current: read what was posted on MAL's forum
+    since the last turn, take in new people, read lists again that are older
+    than 60 days. scripts/nightly_sample.sh runs it; larger numbers grow the
+    sample (about 1.5 requests a list)."""
     _setup()
     from .clients.mal import MalClient
-    from .ingest.fullfetch import cf_refresh
-    with MalClient() as mal:
-        typer.echo(json.dumps(cf_refresh(mal, new_users, retire_days), indent=2, default=str))
-
-
-@sync_app.command("cf-expand")
-def sync_cf_expand(chunk: int = typer.Option(2000, help="new users per step"),
-                   rps: float = typer.Option(None, help="MAL requests/s (default MAL_RPS)")
-                   ) -> None:
-    """Grow the population sample by one step: discover up to `chunk` new
-    forum posters, fetch their public lists (~1.3 MAL requests each).
-    scripts/expand_population.sh repeats it under the MAL lock, at 1.5/s -
-    the rate measured safe in the first full fetch; the scheduled jobs keep
-    MAL_RPS (1/s), which leaves room for the app's own requests."""
-    _setup()
-    from .clients.mal import MalClient
-    from .ingest.fullfetch import cf_expand
+    from .ingest.fullfetch import cf_sample
     with MalClient(rps=rps) as mal:
-        typer.echo(json.dumps(cf_expand(mal, chunk), indent=2, default=str))
+        typer.echo(json.dumps(cf_sample(mal, requests, new), indent=2, default=str))
 
 
 @app.command("report")
@@ -237,7 +224,7 @@ def eval_lists_cmd(cut: str = typer.Option(..., help="the change's date, e.g. 20
 @app.command("aggregates")
 def aggregates_cmd() -> None:
     """Refresh the sample's materialized aggregates (quiz, sequel deltas) -
-    after the monthly cf-refresh and nightly (malrec.aggregates)."""
+    nightly, after the sample's turn (malrec.aggregates)."""
     _setup(verbose=False)
     from .aggregates import refresh
     typer.echo(json.dumps(refresh()))

@@ -50,33 +50,6 @@ def test_under_a_year_old_a_title_has_to_be_less_known_to_count(monkeypatch):
     assert pop.is_gem(quiet, "grown", cuts, TODAY)
 
 
-def test_known_already_takes_points_off_old_famous_titles_only(monkeypatch):
-    """surfaces.known_already: per log10 step inside the KNOWN_RANK most
-    popular, from KNOWN_AGE years after release, times the ranking share;
-    nothing for a new, a lesser-known or an undated title, nothing when off."""
-    import math
-
-    from malrec.config import settings
-    from malrec.surfaces import KNOWN_RANK, known_already
-    titles = [(1, 3, 2010),          # famous and old
-              (2, 30, 2019),         # well known, old
-              (3, 3, 2026),          # famous, this year's
-              (4, 900, 2005),        # old, not one everyone has met
-              (5, 10, None),         # no release year
-              (6, None, 2001)]       # no popularity rank
-    monkeypatch.setattr(settings(), "known_penalty", 0.0)
-    assert known_already(titles, 1.0, 2026) == {}
-    monkeypatch.setattr(settings(), "known_penalty", 0.2)
-    got = known_already(titles, 1.0, 2026)
-    assert set(got) == {1, 2}
-    assert math.isclose(got[1], -0.2 * math.log10(KNOWN_RANK / 3))
-    assert math.isclose(got[2], -0.2 * math.log10(KNOWN_RANK / 30))
-    # a thin list (ranking share near 0) is left alone
-    assert known_already(titles, 0.0, 2026) == {}
-    half = known_already(titles, 0.5, 2026)
-    assert math.isclose(half[1], got[1] / 2)
-
-
 def test_deep_cut_needs_the_gem_pool_and_a_settled_audience(monkeypatch):
     """The "Geheimtipp" flag (2026-12-05): raw popularity put it on nearly
     every new show; now only Hidden Gems' pool, never what is airing or began

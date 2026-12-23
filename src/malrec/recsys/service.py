@@ -35,12 +35,10 @@ from .hybrid import (
     fit_user,
     recency_weight,
     split_user,
-    stacker_extras,
     unit_hash,
     user_rng,
 )
 from .items import ItemStore
-from .series import weights as series_weights
 
 log = logging.getLogger(__name__)
 
@@ -118,9 +116,7 @@ def user_listed(user_id: int, cutoff: dt.datetime | None = None,
     rows = query("""SELECT mal_id, coalesce(finished_at::timestamptz, updated_at, now()) AS at
                       FROM list_entry WHERE user_id = %s""", (user_id,))
     rows = [r for r in rows if (cutoff is None or r["at"] < cutoff) and r["mal_id"] not in exclude]
-    share = series_weights(r["mal_id"] for r in rows)
-    return {r["mal_id"]: recency_weight(r["at"], now, half_life) * share.get(r["mal_id"], 1.0)
-            for r in rows}
+    return {r["mal_id"]: recency_weight(r["at"], now, half_life) for r in rows}
 
 
 def dismissed(user_id: int, cutoff: dt.datetime | None = None) -> dict[int, dt.datetime]:
@@ -162,10 +158,8 @@ def user_examples(user_id: int, cutoff: dt.datetime | None = None,
             if r["mal_id"] not in exclude]
     # a series' entries share its weight (recsys/series.py), counted over the
     # list as it stood at the cutoff
-    share = series_weights(r["mal_id"] for r in rows if cutoff is None or r["at"] < cutoff)
     scored = [Example(r["mal_id"], float(r["score"]),
-                      recency_weight(r["at"], now, half_life) * share.get(r["mal_id"], 1.0),
-                      r["at"])
+                      recency_weight(r["at"], now, half_life), r["at"])
               for r in rows if r["score"] > 0 and (cutoff is None or r["at"] < cutoff)]
     if not scored:
         return [], []
@@ -178,8 +172,8 @@ def user_examples(user_id: int, cutoff: dt.datetime | None = None,
         if cutoff is not None and r["at"] >= cutoff:
             continue
         implicit.append(Example(r["mal_id"], float(min(max(mean + off, 1.0), 10.0)),
-                                cfg.implicit_weight * recency_weight(r["at"], now, half_life)
-                                * share.get(r["mal_id"], 1.0), r["at"]))
+                                cfg.implicit_weight * recency_weight(r["at"], now, half_life),
+                                r["at"]))
     implicit += dismissal_examples(
         {m: at for m, at in dismissed(user_id, cutoff).items() if m not in exclude},
         mean, now, half_life, {r["mal_id"] for r in rows})
@@ -219,12 +213,11 @@ def fit_global(activate: bool = True, stack_share: float = 0.15, seed: int = 0,
     held = {u: data[u] for u in stack_ids}
     cal_users = held
     stacker = fit_stacker(pop, held, store, seed=seed)
-    names = STACK_FEATURES + stacker_extras(stacker)
     meta = {"users": len(users), "pop_users": cut, "stack_users": len(held),
             "calibration_users": "same as stacker", "exam_users_left_out": len(exclude or ()),
             "ratings": len(ra), "items": len(pop.items),
             "params": vars(pop.p), "stacker": dict(zip(
-                names, [round(float(c), 4) for c in stacker.coef_])),
+                STACK_FEATURES, [round(float(c), 4) for c in stacker.coef_])),
             "size_calibration": fit_size_calibration(pop, stacker, store, cal_users,
                                                      seed=seed),
             "seconds": round(time.time() - t0, 1)}
@@ -340,11 +333,10 @@ def _calibration_user(state, w) -> tuple[list, list, list, list]:
     would have made their top TOP_K, when `own` (their whole list) is given."""
     pop, stacker, store, mode, pool = state
     tr, test, cutoff, own = w
-    share = series_weights(m for m, _, _ in tr)
-    ex = [Example(m, sc, recency_weight(a, cutoff) * share.get(m, 1.0), a) for m, sc, a in tr]
+    ex = [Example(m, sc, recency_weight(a, cutoff), a) for m, sc, a in tr]
     um = fit_user(pop, stacker, store, ex, [],
                   mode=blend_mode(len(ex)) if mode != "personal" else "sized",
-                  blend_of="personal", **blend_opts())
+                  **blend_opts())
     items = [m for m, _, _ in test]
     p = um.predict(items)
     ok = ~np.isnan(p)
@@ -501,7 +493,7 @@ def fit_for_user(user_id: int, mode: str | None = None, half_life: float | None 
         return None
     mode = mode or blend_mode(len(scored))
     return fit_user(gm.pop, gm.stacker, item_store(), scored, implicit,
-                    mode=mode, blend_of="personal", **blend_opts(),
+                    mode=mode, **blend_opts(),
                     listed=user_listed(user_id, cutoff, half_life))
 
 
@@ -535,7 +527,7 @@ def temporal_holdout(user_id: int, holdouts: tuple[int, ...] = (30, 40, 50),
         cutoff = test[0]["at"]
         scored, implicit = user_examples(user_id, cutoff, half_life)
         um = fit_user(gm.pop, gm.stacker, store, scored, implicit,
-                      mode=mode or blend_mode(len(rated)), blend_of="personal",
+                      mode=mode or blend_mode(len(rated)),
                       **{**blend_opts(), "size_n": len(rated), **opts})
         items = [r["mal_id"] for r in test]
         p = um.predict(items)
@@ -598,7 +590,7 @@ def prospective_holdout(user_id: int, gm: GlobalModel | None = None,
     if not scored:
         return None
     um = fit_user(gm.pop, gm.stacker, item_store(), scored, implicit,
-                  mode=blend_mode(len(scored)), blend_of="personal",
+                  mode=blend_mode(len(scored)),
                   listed=user_listed(user_id, cutoff, half_life, exclude=test),
                   **{**blend_opts(), **opts})
     ids = [r["mal_id"] for r in rows]
@@ -679,20 +671,24 @@ GATE_TOLERANCE = 0.002        # without an exam: the old single-user rule
 GATE_MAX_SPLIT_DROP = 0.02
 
 
-EXAM_BATCH_DAYS = 2           # lists fetched this close to the newest one form its batch
+EXAM_BATCH_DAYS = 31          # people found this close to the newest one form its batch: a month's
 
 
 def exam_users(since: dt.datetime) -> set[int]:
-    """The newest batch of sampled lists (one rotation), if it was fetched
-    after `since` (the active model's fit). The active model has never seen
-    it and the candidate is fitted without it, so it is a fair exam for
-    both - while every earlier batch the active model has not seen trains
-    the candidate, so a refit after a failed gate still gains new data."""
-    rows = query("""SELECT id FROM cf_user
-                     WHERE state='done' AND n_scored >= %s AND fetched_at > %s
-                       AND fetched_at >= (SELECT max(fetched_at) FROM cf_user WHERE state='done')
-                                         - make_interval(days => %s)""",
-                 (EXAM_MIN_SCORED, since, EXAM_BATCH_DAYS))
+    """The newest batch of sampled lists (a month's nights), if its users were
+    first found after `since` (the active model's fit). The active model has
+    never seen them and the candidate is fitted without them, so it is a fair
+    exam for both - while every earlier batch the active model has not seen
+    trains the candidate, so a refit after a failed gate still gains new data.
+    By discovered_at, not fetched_at: a list read again (fullfetch.cf_sample)
+    is new, but the active model has learned from its older state."""
+    rows = query("""WITH unseen AS (SELECT id, n_scored, discovered_at FROM cf_user
+                                     WHERE state='done' AND discovered_at > %s)
+                    SELECT id FROM unseen
+                     WHERE n_scored >= %s
+                       AND discovered_at >= (SELECT max(discovered_at) FROM unseen)
+                                            - make_interval(days => %s)""",
+                 (since, EXAM_MIN_SCORED, EXAM_BATCH_DAYS))
     ids = sorted(r["id"] for r in rows)
     if len(ids) > EXAM_MAX_USERS:
         ids = sorted(ids, key=lambda u: unit_hash("exam", u))[:EXAM_MAX_USERS]
@@ -712,11 +708,9 @@ def population_exam(gm: GlobalModel, data: dict[int, list[tuple]], users: set[in
             continue
         # seeded per user, so both models see the same split
         train, test, cutoff = split_user(ratings, np.random.default_rng(seed + u))
-        share = series_weights(m for m, _, _ in train)
-        ex = [Example(m, sc, recency_weight(a, cutoff) * share.get(m, 1.0), a)
-              for m, sc, a in train]
+        ex = [Example(m, sc, recency_weight(a, cutoff), a) for m, sc, a in train]
         um = fit_user(gm.pop, gm.stacker, store, ex, [], mode=blend_mode(len(ex)),
-                      blend_of="personal", **blend_opts())
+                      **blend_opts())
         p = np.asarray(um.predict([m for m, _, _ in test]), dtype=float)
         y = np.array([sc for _, sc, _ in test])
         ok = ~np.isnan(p)

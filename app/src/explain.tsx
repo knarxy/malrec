@@ -10,7 +10,7 @@ import { TagLink } from './tags'
 // Driver labels that describe general acclaim rather than this user's taste.
 const CONSENSUS = new Set([
   "loved by those who've seen it", 'highly rated on MyAnimeList', 'highly rated on AniList',
-  'widely watched', 'a favourite for many people', 'broadly liked', 'rarely dropped',
+  'widely watched', 'a favourite for many people',
 ])
 // How well known a title is says nothing about taste, and raw counts
 // misjudge new titles.

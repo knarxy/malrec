@@ -171,33 +171,6 @@ def test_filters_keep():
     assert not Filters(exclude_genres=["Horror"]).keep(film)
 
 
-def test_audience_stats_scaling():
-    from malrec.features import audience_stats
-    mid = audience_stats(0.0437, None, None)
-    assert abs(mid["drop_c"]) < 0.1 and mid["polar_c"] == 0.0
-    assert audience_stats(None, 0.2, None)["drop_c"] > 1       # AniList fallback
-    split = {"10": 300, "100": 300}                            # 1s and 10s only
-    agree = {"70": 290, "80": 310}
-    assert audience_stats(None, None, split)["polar_c"] > 5
-    assert audience_stats(None, None, agree)["polar_c"] < -3
-    assert audience_stats(None, None, {"70": 10})["polar_c"] == 0.0   # too few
-
-
-def test_staff_signal_is_leave_one_out():
-    import scipy.sparse as sp
-
-    from malrec.recsys.items import ItemStore
-    st = ItemStore(rows={}, vec_ids=np.array([]), vecs=np.zeros((0, 256)))
-    # items 1,2,3 share director A; item 4 has director B
-    st.staff = sp.csr_matrix(np.array([[1, 0], [1, 0], [1, 0], [0, 1]], dtype=float))
-    st.staff_row = {1: 0, 2: 1, 3: 2, 4: 3}
-    rated, dev, w = [1, 2], np.array([2.0, 1.0]), np.array([1.0, 1.0])
-    out = st.staff_signal(rated, dev, w, [1, 3, 4, 99], shrink=0.0)
-    assert out[0] == pytest.approx(1.0)        # item 1 sees only item 2, never itself
-    assert out[1] == pytest.approx(1.5)        # unrated item 3 sees both
-    assert out[2] == 0.0 and out[3] == 0.0     # other director / unknown item
-
-
 def test_size_calibration_interpolates_in_log_n():
     from malrec.recsys.service import size_calibration
     t = [{"n": 10, "slope": 0.5, "intercept": 3.0}, {"n": 100, "slope": 0.9, "intercept": 1.0}]
@@ -234,7 +207,6 @@ def test_size_calibration_is_fitted_on_the_blend_accounts_get(monkeypatch):
     modes = {n: kw["mode"] for n, kw in calls}
     assert modes == {25: "sized", 400: "blend"}           # chosen_blend_min 300
     for _, kw in calls:
-        assert kw["blend_of"] == "personal"
         assert (kw["size_n0"], kw["lam_max"], kw["lam_min"]) == (
             cfg.blend_size_n0, cfg.blend_lam_max, cfg.blend_lam_min)
 
@@ -444,6 +416,27 @@ def test_roles_and_draws_do_not_depend_on_who_else_is_sampled():
     assert user_rng("cal", 0, 7, 25).random() != user_rng("cal", 0, 8, 25).random()
 
 
+def test_no_single_user_decides_the_stacker(pop):
+    """What an unknown title gets is learned from few ratings: one person who
+    rates hundreds of them 1 must weigh as much as anyone else."""
+    import datetime as dt
+
+    from malrec.recsys.hybrid import fit_stacker
+    unknown = list(range(5000, 5400))
+    store = _item_store({m: {"mal_id": m} for m in (*A_ITEMS, *B_ITEMS, *unknown)})
+    t0 = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
+
+    def ratings(old, new):
+        return [(m, s, t0 + dt.timedelta(days=k)) for k, (m, s) in enumerate([*old, *new])]
+    known = [(m, 8.0 if k % 2 else 7.0) for k, m in enumerate(A_ITEMS)]
+    users = {u: ratings(known[:16], [(unknown[u], 7.5), (A_ITEMS[17], 8.0), (A_ITEMS[18], 7.0),
+                                     (unknown[u + 50], 7.5)]) for u in range(40)}
+    calm = fit_stacker(pop, users, store)
+    loud = fit_stacker(pop, {**users, 99: ratings(
+        [(m, 7.0) for m in unknown[:320]], [(m, 1.0) for m in unknown[320:]])}, store)
+    assert abs(loud.intercept_ - calm.intercept_) < 0.5
+
+
 def test_als_start_values_belong_to_the_item(pop):
     """Adding a user must not change where the factorisation starts."""
     u, i, s = _two_tribes()
@@ -584,7 +577,7 @@ def _lambda_choice(monkeypatch, criterion: str, truth_sd: float = 1.2,
                 return 7.5 + noise[items]
             return 6.0 + 0.3 * (v - 7.5)
     monkeypatch.setattr(hybrid, "fit_user", lambda *a, mode, **kw: Fit(mode))
-    return hybrid._choose_lambda(None, None, None, scored, [], "personal", None, 40.0, 40,
+    return hybrid._choose_lambda(None, None, None, scored, [], None, 40.0, 40,
                                  False, holdout, criterion)
 
 
@@ -696,7 +689,7 @@ def test_side_contributions_recombine_to_the_blend():
     personal = SimpleNamespace(
         ridge=SimpleNamespace(coef_=np.array([0.4, -0.3, 0.5])),
         vocab=SimpleNamespace(names=names), stacker=SimpleNamespace(),
-        with_stack_features=False, _features=lambda rows: np.array([[1.0, 1.0, 1.2]] * len(rows)))
+        _features=lambda rows: np.array([[1.0, 1.0, 1.2]] * len(rows)))
     um = SimpleNamespace(
         mode="sized", lam=0.4, inner=personal,
         stacker=SimpleNamespace(coef_=rng.normal(0, 0.3, nf)),
@@ -1008,22 +1001,14 @@ def test_consensus_and_mainstream_taste_tell_lists_apart():
     assert user_taste([e(1, 0, "plan_to_watch")], store)["user_consensus"] == CONSENSUS_PRIOR[0]
 
 
-def test_popularity_corrected_labels_favour_the_rare_hit():
-    from types import SimpleNamespace
-
+def test_weighted_labels_favour_the_heavier_hit():
     from malrec.recsys import ltr
-    # three titles rated by 900 / 100 / 10 of the population's raters
-    pop = SimpleNamespace(index={1: 0, 2: 1, 3: 2}, n_raters=np.array([900, 100, 10]))
-    w = ltr.inverse_propensity(pop, [1, 2, 3], 1.0)
-    assert w[1] < w[2] < w[3] and w[2] == pytest.approx(1.0)
-    assert ltr.IPS_CLIP[0] <= min(w.values()) and max(w.values()) <= ltr.IPS_CLIP[1]
     test = {1: 8, 2: 8, 3: 10}                       # the user's mean is 7
-    plain = ltr._labels([1, 2, 3, 4], test, 7.0)
-    assert list(plain) == [1, 1, 2, 0]
-    ips = ltr._labels([1, 2, 3, 4], test, 7.0, w)
-    # a liked popular title still counts, a liked rare one counts more, a miss is 0
-    assert ips[3] == 0 and 1 <= ips[0] < ips[1] < ips[2] <= ltr.IPS_MAX_LABEL
-    assert ips[1] == ltr.IPS_STEPS                   # weight 1, gain 1
+    assert list(ltr._labels([1, 2, 3, 4], test, 7.0)) == [1, 1, 2, 0]
+    got = ltr._labels([1, 2, 3, 4], test, 7.0, {1: 0.25, 2: 1.0, 3: 4.0})
+    # a liked title of little weight still counts, a heavy one more, a miss is 0
+    assert got[3] == 0 and 1 <= got[0] < got[1] < got[2] <= ltr.MAX_LABEL
+    assert got[1] == ltr.LABEL_STEPS                 # weight 1, gain 1
 
 
 def test_dislike_labels_rank_a_hated_title_below_an_unwatched_one():
@@ -1033,7 +1018,7 @@ def test_dislike_labels_rank_a_hated_title_below_an_unwatched_one():
     test = {1: 9.5, 2: 8, 3: 5, 4: 6.5}               # mean 7: loved, liked, hated, so-so
     got = ltr._labels([1, 2, 3, 4, 5, 6], test, 7.0, dislike=0.25, dropped={6})
     assert list(got) == [3, 2, 0, 1, 1, 0]
-    # with weights the same order in IPS_STEPS-ths: hated 0 < unseen < liked
+    # with weights the same order in LABEL_STEPS-ths: hated 0 < unseen < liked
     w = dict.fromkeys(range(1, 7), 1.0)
     weighted = ltr._labels([1, 2, 3, 5], test, 7.0, w, dislike=0.25)
     assert weighted[2] == 0 < weighted[3] < weighted[1] < weighted[0]
@@ -1041,31 +1026,14 @@ def test_dislike_labels_rank_a_hated_title_below_an_unwatched_one():
     assert list(ltr._labels([3, 5], test, 7.0)) == [0, 0]
 
 
-def test_discover_can_have_its_own_popularity_correction(monkeypatch):
+def test_age_balance_leaves_safe_bets_alone(monkeypatch):
     from malrec.config import settings
     from malrec.recsys import ltr
-    monkeypatch.setattr(settings(), "order_ranker_ips", 0.0)
-    monkeypatch.setattr(settings(), "discover_ranker_ips", -1.0)
-    assert ltr.ranker_ips("discover") == ltr.ranker_ips("safe_bets") == 0.0
-    monkeypatch.setattr(settings(), "discover_ranker_ips", 0.5)
-    assert ltr.ranker_ips("discover") == 0.5 and ltr.ranker_ips("hidden_gems") == 0.0
-
-
-def test_age_balance_per_tab(monkeypatch):
-    from malrec.config import settings
-    from malrec.recsys import ltr
-    cfg = settings()
-    monkeypatch.setattr(cfg, "ranker_age_balance", 1.0)
-    monkeypatch.setattr(cfg, "gems_age_balance", -1.0)
-    monkeypatch.setattr(cfg, "safe_bets_age_balance", 0.0)
+    monkeypatch.setattr(settings(), "ranker_age_balance", 1.0)
     assert [ltr.age_balance(s) for s in ("safe_bets", "discover", "hidden_gems")] == [0.0, 1.0, 1.0]
-    monkeypatch.setattr(cfg, "gems_age_balance", 0.0)
-    monkeypatch.setattr(cfg, "safe_bets_age_balance", 0.5)
-    assert [ltr.age_balance(s) for s in ("safe_bets", "discover", "hidden_gems")] == [0.5, 1.0, 0.0]
     fp = ltr.fingerprint()
-    monkeypatch.setattr(cfg, "gems_age_balance", -1.0)
-    monkeypatch.setattr(cfg, "safe_bets_age_balance", 0.0)
-    assert ltr.fingerprint() != fp, "a tab's balance retires its stored rankers"
+    monkeypatch.setattr(settings(), "ranker_age_balance", 0.5)
+    assert ltr.fingerprint() != fp, "another balance retires the stored rankers"
 
 
 def test_age_balanced_labels_give_the_habit_its_weight():
@@ -1251,26 +1219,6 @@ def test_a_long_series_counts_less_than_its_entries():
     assert shares([20, 21], series, 0.0) == {20: 1.0, 21: 1.0}
 
 
-def test_series_weights_reach_the_user_model_inputs(monkeypatch):
-    import datetime as dt
-
-    from malrec.config import settings
-    from malrec.recsys import ltr, series
-    at = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
-    seen = ([{"mal_id": m, "score": 10, "status": "completed", "at": at} for m in range(20, 24)]
-            + [{"mal_id": 5, "score": 7, "status": "completed", "at": at},
-               {"mal_id": 6, "score": 0, "status": "dropped", "at": at}])
-    monkeypatch.setattr(series, "series_of", lambda: {m: 20 for m in range(20, 24)})
-    monkeypatch.setattr(settings(), "series_weight_power", 1.0)
-    sc, im, li = ltr.history_examples(seen, at + dt.timedelta(days=1))
-    w = {e.mal_id: e.weight for e in sc}
-    assert w[20] == pytest.approx(w[5] / 4)                       # four entries share one weight
-    assert li[21] == pytest.approx(li[5] / 4) and [e.mal_id for e in im] == [6]
-    monkeypatch.setattr(settings(), "series_weight_power", 0.0)
-    sc, _, _ = ltr.history_examples(seen, at + dt.timedelta(days=1))
-    assert len({e.weight for e in sc}) == 1                       # off: every entry counts fully
-
-
 def test_profile_genres_need_several_series():
     from malrec.recsys.series import genre_lifts
     gintama = [{"mal_id": m, "score": 10, "mal_genres": ["Samurai", "Comedy"]} for m in range(20, 33)]
@@ -1287,11 +1235,57 @@ def test_a_new_setting_at_its_neutral_value_keeps_stored_rankers_current(monkeyp
     from malrec.recsys import ltr
     before = ltr.fingerprint()
     monkeypatch.setattr(ltr, "FINGERPRINT_SETTINGS",
-                        tuple(k for k in ltr.FINGERPRINT_SETTINGS if k != "series_weight_power"))
+                        tuple(k for k in ltr.FINGERPRINT_SETTINGS if k != "ranker_skip_backlog"))
     assert ltr.fingerprint() == before                 # as it was before the setting existed
     monkeypatch.undo()
-    monkeypatch.setattr(settings(), "series_weight_power", 0.5)
+    monkeypatch.setattr(settings(), "ranker_skip_backlog", 20)
     assert ltr.fingerprint() != before                 # switched on: rankers must be retrained
+
+
+def test_an_unscored_drop_is_a_candidate_of_the_training_query(monkeypatch):
+    """A title dropped after the cutoff ranks below one never watched, with a
+    score or without (ranker_unscored_drops); off, it was no candidate."""
+    import datetime as dt
+    from types import SimpleNamespace
+
+    from malrec.config import settings
+    from malrec.recsys import ltr, parallel
+    day = dt.datetime(2024, 1, 1, tzinfo=dt.UTC)
+    es = [{"mal_id": m, "score": 8, "status": "completed", "at": day + dt.timedelta(days=m)}
+          for m in range(1, 31)]
+    es += [{"mal_id": m, "score": 0, "status": st, "at": day + dt.timedelta(days=at)}
+           for m, st, at in ((50, "dropped", 40), (51, "watching", 40), (52, "dropped", 1))]
+    work = []
+
+    def queries(fn, items, state):
+        work.extend(items)
+        return [None] * len(items)
+
+    monkeypatch.setattr(parallel, "run", queries)
+    monkeypatch.setattr(ltr, "_fit_ranker", lambda *a: None)
+    store = SimpleNamespace(rows={m: {} for m in range(1, 60)})
+    for on in (False, True):
+        monkeypatch.setattr(settings(), "ranker_unscored_drops", on)
+        work.clear()
+        ltr.train_tabs(None, None, store, {"safe_bets": (list(range(1, 60)), None)}, {7: es})
+        assert work and all(50 in w.dropped and 51 not in w.dropped for w in work)
+        for w in work:
+            assert (50 in w.listed) is not on          # dropped after the cutoff
+            assert 51 in w.listed and 52 in w.listed   # watching it; dropped long before
+            y = ltr._labels([50, 58, *w.test], w.test, w.mean, None, 0.25, w.dropped)
+            assert y[0] < y[1] < y[2]
+
+
+def test_removed_settings_keep_the_stored_rankers_current():
+    """The rankers trained before 2026-12-22 carry this fingerprint of the
+    deployed settings: removing the switched-off ones must not retire them.
+    Change it together with a setting that retrains the rankers."""
+    from malrec.config import Settings
+    from malrec.recsys import ltr
+    cfg = Settings(_env_file=None)
+    from unittest import mock
+    with mock.patch.object(ltr, "settings", lambda: cfg):
+        assert ltr.fingerprint() == "7c87654da731"
 
 
 def test_age_aim_scales_this_years_share():
@@ -1332,6 +1326,7 @@ def test_the_ranker_can_see_the_population_models_parts(monkeypatch):
     from malrec.config import settings
     from malrec.rank import OrderTerms
     from malrec.recsys import ltr
+    monkeypatch.setattr(settings(), "ranker_signal_features", "")
     assert ltr.feature_names("safe_bets") == ltr.FEATURES
     monkeypatch.setattr(settings(), "ranker_signal_features", "all")
     assert all(ltr.feature_names(t)[-len(ltr.SIGNAL_FEATURES):] == ltr.SIGNAL_FEATURES
@@ -1430,7 +1425,8 @@ def test_short_lists_take_safe_bets_learned_order_whole(monkeypatch):
     cfg = settings()
     monkeypatch.setattr(cfg, "order_ranker_weight", 0.5)
     monkeypatch.setattr(cfg, "discover_ranker_weight", 0.75)
-    assert ltr.mix_weight("safe_bets", 10) == 0.5            # off by default
+    monkeypatch.setattr(cfg, "order_ranker_short", 0)        # off
+    assert ltr.mix_weight("safe_bets", 10) == 0.5
     monkeypatch.setattr(cfg, "order_ranker_short", 40)
     assert ltr.mix_weight("safe_bets", 39) == 1.0
     assert ltr.mix_weight("safe_bets", 40) == 0.5
@@ -1449,6 +1445,7 @@ def test_one_discovery_tab_takes_every_third_slot_from_hidden_gems(monkeypatch):
     from malrec.recsys import ltr
     cfg = settings()
     monkeypatch.setattr(cfg, "gems_ranker_weight", 1.0)
+    monkeypatch.setattr(cfg, "discover_gems_every", 0)
     assert "hidden_gems" in surfaces.shown_surfaces()
     monkeypatch.setattr(cfg, "discover_gems_every", 3)
     assert "hidden_gems" not in surfaces.shown_surfaces()

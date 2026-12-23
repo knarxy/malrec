@@ -167,10 +167,10 @@ def test_a_filter_that_leaves_nothing_gives_an_empty_list(monkeypatch):
 
 @pytest.fixture()
 def forum(monkeypatch):
-    """expand_discover against one board: a full first listing page, an empty
+    """fullfetch._Forum against one board: a full first listing page, an empty
     second one; `reply` is the status every reply fetch gets."""
     from malrec.ingest import fullfetch
-    calls, saved = [], []
+    calls = []
     state = {"listing": 200, "reply": 500}
 
     def raw_get(mal, path, params, tries=6):
@@ -182,26 +182,21 @@ def forum(monkeypatch):
             return 200, {"data": [{"id": k, "created_by": {"name": f"u{k}"}} for k in range(n)]}
         return state["reply"], {}
     monkeypatch.setattr(fullfetch, "_raw_get", raw_get)
-    monkeypatch.setattr(fullfetch, "_state", lambda stage: {
-        "cursor": {"boards": [{"board_id": 1, "offset": 0, "done": False}]}})
-    monkeypatch.setattr(fullfetch, "_save", lambda stage, cur, done=False: saved.append(cur))
-    monkeypatch.setattr(fullfetch, "_app_user_hashes", set)
-    monkeypatch.setattr(fullfetch, "_add_names", lambda names, excl, src: len(names))
-    return fullfetch, state, calls, saved
+    board = {"board_id": 1, "offset": 0, "done": False}
+    return fullfetch._Forum(None, 10 ** 6), state, calls, board
 
 
 def test_a_failed_reply_fetch_does_not_end_the_board(forum):
-    fullfetch, _, calls, saved = forum
-    assert fullfetch.expand_discover(None, want=10 ** 6) == 100
+    reader, _, calls, board = forum
+    assert len(set().union(*reader.walk([board]))) == 100
     assert ("/forum/topics", 100) in calls          # the second listing page was read
-    assert saved[-1]["boards"][0]["done"]
+    assert board["done"]
 
 
 def test_a_failed_listing_keeps_the_board_for_the_next_run(forum):
-    fullfetch, state, _, saved = forum
+    reader, state, _, board = forum
     state["listing"] = 503
-    assert fullfetch.expand_discover(None, want=10 ** 6) == 0
-    board = saved[-1]["boards"][0]
+    assert list(reader.walk([board])) == [] and reader.down
     assert board["offset"] == 0 and not board["done"]
 
 

@@ -1,22 +1,17 @@
 #!/bin/sh
 # Monthly population refresh (scheduled by /etc/cron.d/malrec).
 #
-#   1. rotate the CF sample: ~800 new public lists from recent discussion
-#      replies, as many lists older than a year retired (~850 MAL requests at
-#      the configured 1 req/s)
-#   1b. refresh AniList for the whole catalogue (malrec sync anilist-refresh,
+#   1. refresh AniList for the whole catalogue (malrec sync anilist-refresh,
 #      ~600 requests at 30/min, ~20 minutes)
 #   2. refit the population model, activated only if the reference profile's (MALREC_USER) temporal
 #      holdout does not get worse (malrec population fit --gate-user)
 #   3. the learned list orders for the active model, if it has none
 #      (malrec ranker train --if-missing, the tabs in one pass, ~1 h after a new model)
 #   4. if it was activated, retrain and rebuild every app user
-#   5. log what in-app feedback says about the ranking weights, the
-#      evaluation report (malrec report) and the baseline comparison
+#   5. log what in-app feedback says about the ranking weights and the
+#      evaluation report (malrec report)
 #
-# DRY_RUN=1 checks every step without changing what users see: no sample rotation,
-# the gate decides but activates nothing (the candidate is kept inactive), users are not rebuilt, the
-# baseline comparison runs on 10 users. Output goes to refresh-dryrun.log so
+# DRY_RUN=1 checks every step without changing what users see: the gate decides but activates nothing (the candidate is kept inactive), users are not rebuilt. Output goes to refresh-dryrun.log so
 # the admin panel's job status still shows the last real run.
 #
 # Only touches the malrec compose project. Output: /opt/malrec/logs/refresh.log
@@ -44,12 +39,9 @@ echo "=== $(date -Is) monthly refresh${DRY_RUN:+ (dry run)} ==="
 lab() { docker compose --profile lab run --rm -T lab "$@"; }
 
 if [ -n "$DRY_RUN" ]; then
-    lab malrec sync cf-refresh --help >/dev/null && echo "cf-refresh: command ok (not run)"
     lab malrec sync anilist-refresh --help >/dev/null && echo "anilist-refresh: command ok (not run)"
     fit=$(lab sh -c 'malrec population fit --dry-run --gate-user "${MALREC_USER:?set MALREC_USER in .env}"')
 else
-    lab malrec sync cf-refresh
-    lab malrec aggregates          # the sample changed: the quiz and sequel deltas follow
     # before the fit, so the new model is trained on current AniList data;
     # AniList being down only costs this month's refresh
     if al=$(lab malrec sync anilist-refresh --scope all); then
@@ -93,9 +85,6 @@ fi
 lab malrec learn-weights || echo "learn-weights failed (non-fatal)"
 # evaluation report: gate vs baselines, range coverage, prospective test
 lab malrec report || echo "report failed (non-fatal)"
-# population-level comparison with baselines on the deployed configuration
-lab python -u experiments/exp_audit.py --max-eval "$([ -n "$DRY_RUN" ] && echo 10 || echo 100)" \
-    2>&1 | grep -v "^[0-9][0-9]:" || echo "exp_audit failed (non-fatal)"
 # the result, by mail to the admin
 printf '%s' "$fit" | docker exec -i malrec-api malrec notify monthly \
     --log "/app/$LOGF" ${DRY_RUN:+--dry-run} || echo "result mail failed (non-fatal)"

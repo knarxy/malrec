@@ -1,0 +1,60 @@
+The settings of December on users no earlier run had read (2026-12-22; bench.py --freeze
+--asof 182 --unread, snapshot 2026-10-10, live settings, one fit per user for every arm).
+
+Why: the benchmark reads the first 300 held-out users of every group, so every setting since
+October was chosen on the same 364 people. Two draws from the other 2,376: 393 people in the
+usual four groups (25 / 150 / 400 entries, whole lists: the same people in several of them, so
+errors are clustered by person), then all the rest that qualify (60 entries before the cutoff,
+3 ratings after it), 500 people with whole lists: nobody unread qualifies for those any more.
+
+Change of each metric against the shipped settings, in per cent; * = beyond two standard
+errors, = unchanged by construction. bad10 and disc_bad10: lower is better.
+
+1. Whole lists, both draws, 800 people
+
+                                    lauc       bad10       hit10         r50      r50old  disc_ips50  disc_hit10    disc_r50 disc_r50old  disc_bad10    any2_r50
+as shipped                         0.745       0.006       0.073       0.175       0.216       0.054       0.018       0.059       0.055       0.008       0.242
+December undone                     -1%*       +31%*       +16%*       +12%*       +14%*       -30%*       -28%*       -28%*       -13%        -28%*        +3% 
+Discover novelty 1.0                   =           =           =           =           =       -13%*        -1%         -2%        +16%*       -21%*        -1% 
+Safe Bets: no learned order         -0%        -45%*       -20%*       -11%*        -6%*       +28%*       +56%*       +28%*        +7%         +8%         -1% 
+no long memory                      -0%         +2%         -0%         +0%         -1%         -2%         -4%         -2%         +1%        +11%*        +0% 
+
+  - December's aim holds: undone, liked titles stand further down in Safe Bets, its top 10 has a
+    third more bad picks, Discover finds a third less that is lesser known. Its price is higher
+    than recorded: Safe Bets' top 10 finds 14 % less than before, its first 50 11 % less.
+  - Discover's novelty 2.0 against 1.0 is a trade, not a gain for free: 15 % more of the lesser
+    known, but 14 % fewer of the older titles they went on to like (z 3.0) and more bad picks.
+    "The older liked titles not worse" (2026-12-05) was wrong.
+  - Safe Bets' learned order moves finds over from Discover (the two tabs together: no change) and
+    brings the bad picks along: without it half as many (both draws). For the order of the liked
+    titles it does nothing (z -0.6). The first draw alone said it hurts there (z +2.3), the second
+    that it helps (z -2.3): one draw of 300 is not enough for a close call.
+  - The long memory does nothing that can be measured in Safe Bets.
+
+2. Candidates, second draw only (500 people; chosen after the first draw)
+
+                                    lauc       bad10       hit10         r50      r50old  disc_ips50  disc_hit10    disc_r50 disc_r50old  disc_bad10    any2_r50
+as shipped                         0.735       0.007       0.072       0.174       0.216       0.054       0.016       0.060       0.059       0.007       0.240
+Discover novelty 1.5                   =           =           =           =           =        -6%*        -5%         -1%         +4%        -12%         -1% 
+Safe Bets: learned order .25        -1%        -17%        -10%*        -5%*        -3%        +11%*       +33%*       +11%*        +1%         +6%         -2% 
+both, and no long memory            -0%        -11%*       -12%*        -6%*        -4%*       +12%        +26%*       +12%*       +17%*        -3%         -2% 
+
+  - Learned order at .25, novelty 1.5 and no long memory together: Discover finds more in every
+    respect, Safe Bets has fewer bad picks and finds 12 % less in its top 10 (guard: 10 %, failed
+    only when the whole interval is beyond it: -16 to -8). Both tabs together: no change.
+    Reference profile: Discover's first 50 +.026 (4 of 8 splits up, none down), Safe Bets' -.010.
+
+3. First draw, mean of the four groups, 393 people
+
+                                    lauc       bad10       hit10         r50      r50old  disc_ips50  disc_hit10    disc_r50 disc_r50old  disc_bad10    any2_r50
+as shipped                         0.719       0.006       0.071       0.162       0.205       0.045       0.015       0.048       0.043       0.007       0.215
+December undone                     -2%*       +44%*       +11%*        +9%*        +9%*       -25%*       -33%*       -18%*        +2%        -32%*        +4%*
+Discover novelty 1.0                   =           =           =           =           =       -13%*        -2%         +2%        +26%*       -14%         +1% 
+Discover: no learned order             =           =           =           =           =       -18%*       -16%*       -18%*       -11%        -37%*        -4%*
+Safe Bets: no learned order         -0%        -14%        -17%*       -14%*        -5%*       +27%*       +53%*       +31%*        -2%         +4%         -3%*
+no long memory                      -0%         -6%*        -1%         -0%         -1%         +1%         -1%         -0%         -2%         +7%         -0% 
+no genre and age balance            +0%         -6%         -3%*        -4%*        -2%         +8%        +20%*       +11%*        +0%         +2%         -0% 
+
+  - Discover's learned order earns its place. The genre and age balance costs Discover finds and
+    gives Safe Bets some; it is there for the mix, which it halves the distance to. Not to be
+    measured apart: see genre_calibration in config.py.

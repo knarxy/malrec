@@ -26,7 +26,9 @@ import datetime as dt
 import hashlib
 import logging
 import math
+import re
 import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import httpx
@@ -69,6 +71,12 @@ def _save(stage: str, cursor: dict, done: bool = False) -> None:
 
 # ------------------------------------------------------------- raw access --
 
+def _shown(path: str) -> str:
+    """The path as a log may keep it: without the username, which the sample
+    does not keep either."""
+    return re.sub(r"^/users/[^/]+", "/users/*", path)
+
+
 def _raw_get(mal: MalClient, path: str, params: dict, tries: int = 6) -> tuple[int, dict]:
     """Like MalClient.get, but reports the final status instead of hiding it.
 
@@ -81,7 +89,7 @@ def _raw_get(mal: MalClient, path: str, params: dict, tries: int = 6) -> tuple[i
         try:
             r = mal._http.get(path, params=params)
         except (httpx.TimeoutException, httpx.TransportError) as e:
-            log.warning("MAL %s on %s (try %d)", type(e).__name__, path, attempt + 1)
+            log.warning("MAL %s on %s (try %d)", type(e).__name__, _shown(path), attempt + 1)
             time.sleep(3 * (attempt + 1))
             continue
         if r.status_code == 200:
@@ -89,14 +97,16 @@ def _raw_get(mal: MalClient, path: str, params: dict, tries: int = 6) -> tuple[i
                 return 200, r.json()
             except ValueError:
                 # a proxy's error page with a 200: as transient as a 5xx (ING-8)
-                log.warning("MAL sent a 200 that is not JSON on %s (try %d)", path, attempt + 1)
+                log.warning("MAL sent a 200 that is not JSON on %s (try %d)", _shown(path),
+                            attempt + 1)
                 time.sleep(min(60, 3 * 2 ** attempt))
                 continue
         if r.status_code in (403, 404):
             return r.status_code, {}
         # 307 to error.json, 429 and 5xx are all transient load shedding;
-        # logged, so a bulk run can be watched for it (scripts/expand_population.sh)
-        log.warning("MAL shedding load: HTTP %s on %s (try %d)", r.status_code, path, attempt + 1)
+        # logged, so a long run can be watched for it
+        log.warning("MAL shedding load: HTTP %s on %s (try %d)", r.status_code, _shown(path),
+                    attempt + 1)
         time.sleep(min(60, 3 * 2 ** attempt))
     return 0, {}
 
@@ -144,6 +154,19 @@ def _app_user_hashes() -> set[str]:
     return {name_hash(r["mal_username"]) for r in query("SELECT mal_username FROM app_user")}
 
 
+def _boards(mal: MalClient) -> list[dict]:
+    """Every board and subboard of the forum, unread."""
+    _, b = _raw_get(mal, "/forum/boards", {})
+    boards = []
+    for cat in b.get("categories", []):
+        for board in cat.get("boards", []):
+            boards.append({"board_id": board["id"], "offset": 0, "done": False})
+            for sub in board.get("subboards", []) or []:
+                boards.append({"board_id": board["id"], "subboard_id": sub["id"],
+                               "offset": 0, "done": False})
+    return boards
+
+
 def cf_discover(mal: MalClient, target: int = CF_DISCOVER_TARGET) -> dict:
     """Collect usernames from forum topic listings.
 
@@ -159,16 +182,7 @@ def cf_discover(mal: MalClient, target: int = CF_DISCOVER_TARGET) -> dict:
         _save("cf_discover", st["cursor"], done=True)
         return {"users": have}
 
-    boards = st["cursor"].get("boards")
-    if not boards:
-        _, b = _raw_get(mal, "/forum/boards", {})
-        boards = []
-        for cat in b.get("categories", []):
-            for board in cat.get("boards", []):
-                boards.append({"board_id": board["id"], "offset": 0, "done": False})
-                for sub in board.get("subboards", []) or []:
-                    boards.append({"board_id": board["id"], "subboard_id": sub["id"],
-                                   "offset": 0, "done": False})
+    boards = st["cursor"].get("boards") or _boards(mal)
     excluded = _app_user_hashes()
 
     while have < target and any(not b["done"] for b in boards):
@@ -229,31 +243,43 @@ def _fetch_list(mal: MalClient, name: str) -> tuple[int, list[dict]]:
     return status, entries
 
 
-def _store_list(u: dict, entries: list[dict]) -> bool:
-    """One user per transaction; the username is dropped once stored."""
+def _write_list(cur, user_id: int, entries: list[dict]) -> None:
+    """The list's rows and its stamp; the username is dropped with it."""
     rows = []
     for e in entries:
         ls = e.get("list_status") or {}
         # MAL returns partial dates ("2015", "2015-04"); widen them
-        rows.append((u["id"], e["node"]["id"], ls.get("score") or 0,
+        rows.append((user_id, e["node"]["id"], ls.get("score") or 0,
                      ls.get("status") or "unknown", _date(ls.get("finish_date")),
                      ls.get("updated_at")))
+    cur.executemany(
+        "INSERT INTO cf_rating (user_id, mal_id, score, status, finished_at,"
+        " updated_at) VALUES (%s,%s,%s,%s,%s,%s)"
+        " ON CONFLICT (user_id, mal_id) DO NOTHING", rows)
+    cur.execute(
+        "UPDATE cf_user SET state='done', name=NULL, fetched_at=now(),"
+        " n_entries=%s, n_scored=%s WHERE id=%s",
+        (len(rows), sum(1 for r in rows if r[2] > 0), user_id))
+
+
+def _store_list(u: dict, entries: list[dict]) -> bool:
+    """A list just read, in one transaction: a new person's first, or a known
+    one's exchanged for it. Not for someone who left the sample while it was
+    being read (an account created meanwhile: store.leave_sample)."""
     try:
         with conn() as c, c.cursor() as cur:
-            cur.executemany(
-                "INSERT INTO cf_rating (user_id, mal_id, score, status, finished_at,"
-                " updated_at) VALUES (%s,%s,%s,%s,%s,%s)"
-                " ON CONFLICT (user_id, mal_id) DO NOTHING", rows)
-            cur.execute(
-                "UPDATE cf_user SET state='done', name=NULL, fetched_at=now(),"
-                " n_entries=%s, n_scored=%s WHERE id=%s",
-                (len(rows), sum(1 for r in rows if r[2] > 0), u["id"]))
+            cur.execute("SELECT 1 FROM cf_user WHERE id=%s AND state IN ('pending', 'done')"
+                        " FOR UPDATE", (u["id"],))
+            if cur.fetchone() is None:
+                return False
+            cur.execute("DELETE FROM cf_rating WHERE user_id=%s", (u["id"],))
+            _write_list(cur, u["id"], entries)
             c.commit()
     except Exception as e:  # noqa: BLE001
-        # One malformed list must not end a multi-hour run. The name is kept
-        # so the user can be retried once the cause is fixed.
+        # One malformed list must not end a multi-hour run. A known person's old
+        # list stands; a new one keeps the name, to be retried once it is fixed.
         log.error("could not store list for cf_user %s: %s", u["id"], e)
-        execute("UPDATE cf_user SET state='error' WHERE id=%s", (u["id"],))
+        execute("UPDATE cf_user SET state='error' WHERE id=%s AND state='pending'", (u["id"],))
         return False
     return True
 
@@ -399,175 +425,179 @@ def backfill(mal: MalClient, min_members: int = MAL_DETAILS_MIN_MEMBERS) -> dict
     return out
 
 
-# ---------------------------------------------------------------- refresh --
+# ------------------------------------------------- keeping the sample current --
 #
-# Usernames are dropped once a list is stored, so a sampled user can never be
-# re-read. The sample is kept current by rotation instead: add a capped batch
-# of new users, then retire the same number of the oldest lists.
+# Once the first lists are in, a little of the forum is read every night
+# (scripts/nightly_sample.sh). Usernames are dropped when a list is stored, but
+# not their hashes: whoever posts again is recognised, and their list, if it was
+# read long ago, is exchanged for today's. Whoever is new joins the sample;
+# their lists are also the exam of the next population model (service.exam_users).
 #
-# New users come from the *replies* in the newest anime discussion topics, not
-# just topic starters and last posters: episode threads are where casual
-# viewers post, which pulls the sample away from forum regulars.
+# Before 2026-12-22 a monthly job looked for new people only, in the first page
+# of replies of 40 topics: it found 80 and 55 in its last two runs, and 20,364 of
+# 20,499 lists were from October or older.
 
-REFRESH_NEW_USERS = 800
-REFRESH_RETIRE_DAYS = 365
+SAMPLE_PAGES = 5                 # pages of 100 replies read per topic, the newest ones
+SAMPLE_TOPICS = 20               # topics per board and turn, so every board's newest come first
+SAMPLE_RENEW_DAYS = 60           # lists read since then are left alone
+SAMPLE_RETIRE_DAYS = 365
+SAMPLE_MAX_FAILS = 10            # lists in a row MAL did not answer for: stop
 
 
-def discover_from_posts(mal: MalClient, want: int, topics_per_board: int = 40) -> int:
-    _, b = _raw_get(mal, "/forum/boards", {})
-    boards = [bd for cat in b.get("categories", []) for bd in cat.get("boards", [])
-              if "anime" in (bd.get("title") or "").lower()]
-    excluded = _app_user_hashes()
-    added = 0
-    for bd in boards:
-        if added >= want:
-            break
-        status, d = _raw_get(mal, "/forum/topics", {"board_id": bd["id"], "limit": 100})
-        topics = (d.get("data") or [])[:topics_per_board] if status == 200 else []
-        for t in topics:
-            if added >= want:
-                break
-            status, p = _raw_get(mal, f"/forum/topic/{t['id']}", {"limit": 100})
+def _due(names: set[str], older_days: int, skip: set[int]) -> list[dict]:
+    """The sampled lists behind these names that were read more than
+    `older_days` ago. App users are 'excluded' there, never 'done'."""
+    by_hash = {name_hash(n): n for n in names}
+    rows = query("SELECT id, name_hash FROM cf_user WHERE state='done' AND name_hash = ANY(%s)"
+                 " AND fetched_at < now() - make_interval(days => %s) ORDER BY id",
+                 (list(by_hash), older_days))
+    return [{"id": r["id"], "name": by_hash[r["name_hash"]]} for r in rows if r["id"] not in skip]
+
+
+def _join(names: set[str], excluded: set[str], most: int) -> list[dict]:
+    """Up to `most` of these names that the sample has never met, now pending."""
+    known = {r["name_hash"] for r in query(
+        "SELECT name_hash FROM cf_user WHERE name_hash = ANY(%s)", ([name_hash(n) for n in names],))}
+    new = sorted(n for n in names if name_hash(n) not in known | excluded)[:max(0, most)]
+    return [r for n in new for r in query(
+        "INSERT INTO cf_user (name_hash, name, state, source)"
+        " VALUES (%s, %s, 'pending', 'mal_sample') ON CONFLICT (name_hash) DO NOTHING"
+        " RETURNING id, name", (name_hash(n), n))]
+
+
+class _Forum:
+    """MAL's forum as this turn reads it: every request counted, `left` to go."""
+
+    def __init__(self, mal: MalClient, requests: int):
+        self.mal, self.left, self.used, self.down = mal, requests, 0, False
+
+    def get(self, path: str, params: dict) -> tuple[int, dict]:
+        self.left, self.used = self.left - 1, self.used + 1
+        return _raw_get(self.mal, path, params)
+
+    def posters(self, topic: dict, since: str) -> set[str]:
+        """Who replied in a topic, from its newest page back to `since`."""
+        names: set[str] = set()
+        end = topic.get("number_of_posts") or 1
+        for _ in range(SAMPLE_PAGES):
+            start = max(0, end - 100)
+            status, p = self.get(f"/forum/topic/{topic['id']}",
+                                 {"limit": end - start, "offset": start})
             posts = ((p.get("data") or {}).get("posts") or []) if status == 200 else []
-            names: set[str] = {n for x in posts if (n := (x.get("created_by") or {}).get("name"))}
-            rows = [(name_hash(n), None if name_hash(n) in excluded else n,
-                     "excluded" if name_hash(n) in excluded else "pending") for n in names]
-            if not rows:
-                continue
-            with conn() as c, c.cursor() as cur:
-                for row in rows:
-                    cur.execute(
-                        "INSERT INTO cf_user (name_hash, name, state, source)"
-                        " VALUES (%s,%s,%s,'mal_topic_posts') ON CONFLICT (name_hash) DO NOTHING"
-                        " RETURNING id", row)
-                    if cur.fetchone() and row[2] == "pending":
-                        added += 1
-                c.commit()
-    log.info("refresh: %d new users from topic replies", added)
-    return added
+            names |= {n for x in posts if (x.get("created_at") or since) >= since
+                      and (n := (x.get("created_by") or {}).get("name"))}
+            if start == 0 or not posts or (posts[0].get("created_at") or since) < since:
+                break
+            end = start
+        return names
+
+    def walk(self, boards: list[dict], since: str = "") -> Iterator[set[str]]:
+        """The names met in every board's topics, the last answered first and
+        SAMPLE_TOPICS of a board at a time, back to `since`. `boards` keeps the
+        place, so a later turn goes on where this one's requests ran out."""
+        while any(not b["done"] for b in boards):
+            for b in boards:
+                if b["done"]:
+                    continue
+                params = {"board_id": b["board_id"], "limit": 100, "offset": b["offset"]}
+                if b.get("subboard_id"):
+                    params["subboard_id"] = b["subboard_id"]
+                status, d = self.get("/forum/topics", params)
+                if status not in (200, 403, 404):
+                    log.warning("sample: topic listing returned %s, stopping this turn", status)
+                    self.down = True
+                    return
+                topics = d.get("data", []) if status == 200 else []
+                more = len(topics) == 100
+                if since:                       # sorted by the last reply
+                    recent = [t for t in topics if (t.get("last_post_created_at") or "") >= since]
+                    more, topics = more and len(recent) == len(topics), recent
+                at = b.get("topic", 0)
+                if at == 0:
+                    yield {n for t in topics for k in ("created_by", "last_post_created_by")
+                           if (n := (t.get(k) or {}).get("name"))}
+                for t in topics[at:at + SAMPLE_TOPICS]:
+                    names = self.posters(t, since)
+                    b["topic"] = at = at + 1
+                    yield names
+                    if self.left <= 0:
+                        break
+                if at >= len(topics):           # this page of the listing is through
+                    b["offset"], b["topic"], b["done"] = b["offset"] + 100, 0, not more
+                if self.left <= 0:
+                    return
 
 
-def cf_refresh(mal: MalClient, new_users: int = REFRESH_NEW_USERS,
-               retire_days: int = REFRESH_RETIRE_DAYS) -> dict:
-    """One rotation: capped discovery, fetch the new lists, retire as many of
-    the oldest lists (older than `retire_days`) as were added. About
-    `new_users` + ~50 requests - a quarter of an hour at 1 req/s."""
-    found = discover_from_posts(mal, new_users)
-    lists = cf_lists(mal)
-    stored = lists.get("stored", 0)
+def cf_sample(mal: MalClient, requests: int = 1000, new: int = 25,
+              older_days: int = SAMPLE_RENEW_DAYS, retire_days: int = SAMPLE_RETIRE_DAYS) -> dict:
+    """One turn of keeping the sample current, of about `requests` MAL
+    requests: first what was posted since the last turn began (what they do
+    not reach is left out), then further back from where the last turn stopped
+    (fetch_state 'cf_sample').
+
+    Up to `new` people the sample has never met join it, and as many of the
+    lists nobody has read for `retire_days` leave it. A known person's list
+    older than `older_days` is read again; one that is private or empty by now
+    stays as it is stored and is not asked for again."""
+    cursor = _state("cf_sample")["cursor"] or {}
+    began, since = _now().isoformat(timespec="seconds"), cursor.get("began")
+    forum = _Forum(mal, requests)
+    fresh = _boards(mal)
+    if not fresh:
+        return {"stopped": "MAL did not answer"}
+    back = cursor.get("back") or [dict(b) for b in fresh]
+    skip, excluded = set(cursor.get("skip") or []), _app_user_hashes()
+    out = {"new": 0, "renewed": 0, "unavailable": 0, "missed": 0}
+    in_a_row = 0
+
+    def read(people: list[dict], joining: bool, pool: ThreadPoolExecutor) -> None:
+        nonlocal in_a_row
+        for u, (status, entries) in zip(people, pool.map(lambda u: _fetch_list(mal, u["name"]),
+                                                         people)):
+            n = 1 + len(entries) // 1000
+            forum.left, forum.used = forum.left - n, forum.used + n
+            if status in (403, 404) or (status == 200 and not entries):
+                out["unavailable"] += 1
+                if joining:
+                    execute("UPDATE cf_user SET state='private', name=NULL, fetched_at=now()"
+                            " WHERE id=%s AND state='pending'", (u["id"],))
+                else:
+                    skip.add(u["id"])
+            elif status == 200 and _store_list(u, entries):
+                out["new" if joining else "renewed"] += 1
+            else:
+                out["missed"] += 1              # a new one stays pending for the next turn
+            in_a_row = in_a_row + 1 if status == 0 else 0
+
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        read(query("SELECT id, name FROM cf_user WHERE state='pending' ORDER BY id LIMIT %s", (new,)),
+             True, pool)
+        for boards, until in ((fresh, since), (back, "")) if since else ((back, ""),):
+            for names in forum.walk(boards, until):
+                read(_due(names, older_days, skip), False, pool)
+                read(_join(names, excluded, new - out["new"]), True, pool)
+                if in_a_row >= SAMPLE_MAX_FAILS:
+                    forum.down = True
+                if forum.left <= 0 or forum.down:
+                    break
+            if forum.left <= 0 or forum.down:
+                break
+    _save("cf_sample", {"began": since if forum.down else began, "back": back,
+                        "skip": sorted(skip)},
+          done=all(b["done"] for b in back))
     retired = query("""
         UPDATE cf_user SET state = 'retired' WHERE id IN (
             SELECT id FROM cf_user WHERE state = 'done'
-               AND fetched_at < now() - %s::interval
+               AND fetched_at < now() - make_interval(days => %s)
              ORDER BY fetched_at LIMIT %s)
-        RETURNING id""", (f"{int(retire_days)} days", stored))
+        RETURNING id""", (retire_days, out["new"]))
     if retired:
         execute("DELETE FROM cf_rating WHERE user_id = ANY(%s)", ([r["id"] for r in retired],))
-    out = {"discovered": found, **lists, "retired": len(retired)}
-    log.info("cf refresh: %s", out)
-    return out
-
-
-# ------------------------------------------------------------- expansion --
-
-EXPAND_POST_PAGES = 5            # pages of 100 replies read per topic
-
-
-def _expand_boards(mal: MalClient) -> list[dict]:
-    _, b = _raw_get(mal, "/forum/boards", {})
-    boards = []
-    for cat in b.get("categories", []):
-        for board in cat.get("boards", []):
-            boards.append({"board_id": board["id"], "offset": 0, "done": False})
-            for sub in board.get("subboards", []) or []:
-                boards.append({"board_id": board["id"], "subboard_id": sub["id"],
-                               "offset": 0, "done": False})
-    return boards
-
-
-def _add_names(names: set[str], excluded: set[str], source: str) -> int:
-    rows = [(name_hash(n), None if name_hash(n) in excluded else n,
-             "excluded" if name_hash(n) in excluded else "pending", source) for n in names]
-    added = 0
-    with conn() as c, c.cursor() as cur:
-        for row in rows:
-            cur.execute("INSERT INTO cf_user (name_hash, name, state, source)"
-                        " VALUES (%s,%s,%s,%s) ON CONFLICT (name_hash) DO NOTHING"
-                        " RETURNING id", row)
-            if cur.fetchone() and row[2] == "pending":
-                added += 1
-        c.commit()
-    return added
-
-
-def expand_discover(mal: MalClient, want: int) -> int:
-    """Find `want` new usernames for the sample, resuming where the last call
-    stopped (fetch_state 'cf_expand').
-
-    Every board's topics newest first, and for each topic the posters of its
-    first pages of replies: people active on the forums now, so their lists
-    reach the newest seasons - which the population model needs most. Older
-    topics follow as the newer ones run dry.
-    """
-    st = _state("cf_expand")
-    cur = st["cursor"] or {}
-    boards = cur.get("boards") or _expand_boards(mal)
-    excluded = _app_user_hashes()
-    added = 0
-    # round-robin over boards, one listing page each, so no single board dominates
-    while added < want and any(not b["done"] for b in boards):
-        for b in boards:
-            if b["done"] or added >= want:
-                continue
-            params = {"board_id": b["board_id"], "limit": 100, "offset": b["offset"]}
-            if b.get("subboard_id"):
-                params["subboard_id"] = b["subboard_id"]
-            listing, d = _raw_get(mal, "/forum/topics", params)
-            if listing not in (200, 403, 404):
-                # MAL busy or unreachable: the board keeps its place for the next run
-                log.warning("expand: topic listing returned %s, stopping this run", listing)
-                _save("cf_expand", {"boards": boards})
-                return added
-            topics = d.get("data", []) if listing == 200 else []
-            names = {n for t in topics for k in ("created_by", "last_post_created_by")
-                     if (n := (t.get(k) or {}).get("name"))}
-            added += _add_names(names, excluded, "mal_expand")
-            for t in topics:
-                if added >= want:
-                    break
-                for page in range(EXPAND_POST_PAGES):
-                    status, p = _raw_get(mal, f"/forum/topic/{t['id']}",
-                                         {"limit": 100, "offset": page * 100})
-                    posts = ((p.get("data") or {}).get("posts") or []) if status == 200 else []
-                    added += _add_names({n for x in posts
-                                         if (n := (x.get("created_by") or {}).get("name"))},
-                                        excluded, "mal_expand")
-                    if len(posts) < 100:
-                        break
-            b["offset"] += 100
-            # the listing alone says whether the board has more pages; a failed
-            # reply fetch used to end the board for good
-            if listing != 200 or len(topics) < 100:
-                b["done"] = True
-            _save("cf_expand", {"boards": boards})
-        log.info("expand: %d new usernames so far", added)
-    return added
-
-
-def cf_expand(mal: MalClient, chunk: int) -> dict:
-    """One step of growing the sample: discover up to `chunk` new users, then
-    fetch every pending public list. Run repeatedly (scripts/
-    expand_population.sh), each step under the shared MAL lock, so the
-    nightly jobs can run between steps."""
-    pending = scalar("SELECT count(*) FROM cf_user WHERE state='pending'") or 0
-    found = expand_discover(mal, max(0, chunk - pending)) if pending < chunk else 0
-    # Eight lists in flight at 1.5 req/s made MAL shed load (976 307s in an
-    # hour, 2026-10-09); three at 1 req/s is the setting it has always taken.
-    lists = cf_lists(mal)
-    total = scalar("SELECT count(*) FROM cf_user WHERE state='done'") or 0
-    out = {"discovered": found, **lists, "lists_total": total}
-    log.info("cf expand: %s", out)
-    return out
+    result: dict = {**out, "retired": len(retired), "requests": forum.used}
+    if forum.down:
+        result["stopped"] = "MAL did not answer"
+    log.info("cf sample: %s", result)
+    return result
 
 
 # ----------------------------------------------------------------- runner --

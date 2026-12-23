@@ -208,6 +208,7 @@ def audit_log(v: Admin) -> list[dict]:
 # log file -> (job code, how often it should run, in hours). Codes and states
 # are translated by the app (app/src/i18n.tsx, "adm.job.*", "adm.jobstate.*").
 JOBS = {
+    "sample.log": ("sample", 26),
     "users.log": ("list_sync", 26),
     "backup.log": ("backup", 26),
     "upcoming.log": ("upcoming", 24 * 8),

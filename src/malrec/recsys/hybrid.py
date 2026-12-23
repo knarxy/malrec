@@ -39,45 +39,24 @@ from sklearn.linear_model import Ridge
 from ..features import Vocabulary, build_vocabulary, vectorise, vectorise_store
 from .cf import FoldIn, PopulationModel
 from .items import ItemStore
-from .series import weights as series_weights
 
 log = logging.getLogger(__name__)
 
 STACK_FEATURES = ("bias", "knn", "mf", "support", "known", "mal_c", "al_c", "pop",
                   "knn_x_support")
-# Optional stacker inputs (config.stack_extras). A fitted stacker records the
-# ones it was trained with in `extras_`, so a stored model always gets the
-# columns it expects whatever the current config says.
-STACK_EXTRAS = ("staff", "drop", "polar", "tag_cos")
-
-
-def stacker_extras(stacker) -> tuple[str, ...]:
-    return tuple(getattr(stacker, "extras_", ()))
-
-
-def stack_static(r: dict) -> tuple[float, float, float, float, float]:
-    """A title's own stacker inputs (mal_c, al_c, pop, drop, polar), its
+def stack_static(r: dict) -> tuple[float, float, float]:
+    """A title's own stacker inputs (mal_c, al_c, pop), its
     defaults for a title without a row."""
     def val(key, default):
         return r.get(key) or default
     return (val("mal_mean", 7.5) - 7.5, (val("al_average_score", 75) - 75) / 10,
-            math.log10(max(val("mal_popularity", 5000), 1)) - 3,
-            float(val("drop_c", 0.0)), float(val("polar_c", 0.0)))
+            math.log10(max(val("mal_popularity", 5000), 1)) - 3)
 
 
-def stack_matrix(sig: dict[str, np.ndarray], items: list[int], store: ItemStore,
-                 extras: tuple[str, ...] = ()) -> np.ndarray:
+def stack_matrix(sig: dict[str, np.ndarray], items: list[int], store: ItemStore) -> np.ndarray:
     S = store.content().stack[store.positions(items)]
-    cols = [sig["bias"], sig["knn"], sig["mf"], sig["support"], sig["known"],
-            S[:, 0], S[:, 1], S[:, 2], sig["knn"] * sig["support"]]
-    for e in extras:
-        if e == "drop":
-            cols.append(S[:, 3])
-        elif e == "polar":
-            cols.append(S[:, 4])
-        else:                                   # staff, tag_cos: user-dependent
-            cols.append(sig[e])
-    return np.column_stack(cols)
+    return np.column_stack([sig["bias"], sig["knn"], sig["mf"], sig["support"], sig["known"],
+                            S[:, 0], S[:, 1], S[:, 2], sig["knn"] * sig["support"]])
 
 
 # The batches a user model computes, kept for when the same one is asked for
@@ -120,28 +99,6 @@ def _memo(model, kind: tuple, items: list[int], build: Callable[[], T], keep=Non
     return val
 
 
-def extra_signals(sig: dict[str, np.ndarray], fold: FoldIn, store: ItemStore,
-                  taste: np.ndarray | None, items: list[int],
-                  extras: tuple[str, ...]) -> dict[str, np.ndarray]:
-    """Adds the user-dependent extras to a FoldIn.signals() dict."""
-    if "staff" in extras:
-        sig["staff"] = staff_affinity(fold, store, items)
-    if "tag_cos" in extras:
-        sig["tag_cos"] = np.array([float(store.vecs[store.vec_index[m]] @ taste)
-                                   if taste is not None and m in store.vec_index else 0.0
-                                   for m in items])
-    return sig
-
-
-def staff_affinity(fold: FoldIn, store: ItemStore, items: list[int]) -> np.ndarray:
-    """store.staff_signal on the fold's bias-free deviations: how much more
-    than the population expected the user liked other work by these people."""
-    if not len(fold.J):
-        return np.zeros(len(items))
-    rated = fold.model.items[fold.J].tolist()
-    return store.staff_signal(rated, fold.d, fold.w, items)
-
-
 @dataclass
 class Example:
     """One training row for a user: a real rating or an implicit pseudo-rating."""
@@ -152,7 +109,7 @@ class Example:
     foldin: bool = False            # an implicit row placed in the population fold-in too
 
 
-MODES = ("personal", "stack", "hierarchical", "augmented", "blend", "sized")
+MODES = ("personal", "stack", "blend", "sized")
 
 
 def size_weight(n: int, n0: float, scale: float) -> float:
@@ -171,10 +128,7 @@ class UserModel:
     """
     personal      content ridge on raw scores - the original production model
     stack         population layer only
-    hierarchical  stack + ridge(content + stack inputs) fitted to its residual
-    augmented     ridge(content + stack inputs) on raw scores: population
-                  signals are just more features, used only as far as they help
-    blend         lam * personal-side model + (1 - lam) * stack, with lam
+    blend         lam * personal + (1 - lam) * stack, with lam
                   chosen on the user's own newest ratings when there are enough
                   of them, and from list size otherwise
     sized         lam * personal + (1 - lam) * stack with lam = size_weight(n):
@@ -187,39 +141,26 @@ class UserModel:
     taste: np.ndarray | None
     vocab: Vocabulary | None = None
     ridge: Ridge | None = None
-    with_stack_features: bool = False
-    on_residual: bool = False
     alpha: float | None = None
     lam: float = 1.0
     inner: UserModel | None = None   # the personal-side model inside a blend
 
     def stack_inputs(self, items: list[int]) -> np.ndarray:
         def build():
-            ex = stacker_extras(self.stacker)
-            sig = extra_signals(self.fold.signals(items), self.fold, self.store, self.taste,
-                                items, ex)
-            return stack_matrix(sig, items, self.store, ex)
+            return stack_matrix(self.fold.signals(items), items, self.store)
         return _memo(self, ("stack",), items, build)
 
     def stack(self, items: list[int]) -> np.ndarray:
         return self.fold.mu + self.stacker.predict(self.stack_inputs(items))
 
     def rows(self, items: list[int]) -> list[dict]:
-        """Feature rows for the personal model, with staff affinity filled in
-        when a content column uses it."""
-        aff = None
-        if self.vocab is not None and "staff_aff" in self.vocab.extra:
-            aff = staff_affinity(self.fold, self.store, items)
-        return self.store.user_rows(items, self.taste, staff_aff=aff)
+        """Feature rows for the personal model."""
+        return self.store.user_rows(items, self.taste)
 
     def _features(self, rows: list[dict]) -> np.ndarray:
         if self.vocab is None:
             raise RuntimeError("this user model has no personal part fitted")
-        X = vectorise(rows, self.vocab)
-        if not self.with_stack_features:
-            return X
-        ids = [r["mal_id"] for r in rows]
-        return np.hstack([X, self.stack_inputs(ids)])
+        return vectorise(rows, self.vocab)
 
     def _predict_known(self, rows: list[dict]) -> np.ndarray:
         ids = [r["mal_id"] for r in rows]
@@ -232,8 +173,7 @@ class UserModel:
             return self.lam * self.inner._predict_known(rows) + (1 - self.lam) * st
         if self.ridge is None:           # too few ratings to fit anything
             return self.stack(ids)
-        pred = self.ridge.predict(self._features(rows))
-        return pred + self.stack(ids) if self.on_residual else pred
+        return self.ridge.predict(self._features(rows))
 
     def relevance(self, items: list[int]) -> np.ndarray:
         """Co-occurrence relevance, z-scored across the given items: how far
@@ -253,8 +193,8 @@ class UserModel:
 
     # The prediction paths below read the store's columns instead of building
     # rows(): the same features to the bit (vectorise_store), without a dict
-    # per title. rows() and _features(rows) stay for training, whose rows
-    # carry columns of their own (age_y), and for explanations.
+    # per title. rows() and _features(rows) stay for training and for
+    # explanations.
 
     def _known(self, items: list[int]) -> list[int]:
         """The ids of `items` that rows() would build a row for."""
@@ -278,18 +218,8 @@ class UserModel:
             raise RuntimeError("this user model has no personal part fitted")
 
         def build():
-            staff = None
-            if "staff_aff" in vocab.extra:
-                aff = staff_affinity(self.fold, self.store, items)
-                rows = self.store.rows
-                staff = np.array([float(aff[k]) for k, m in enumerate(items) if m in rows],
-                                 dtype=np.float64)
-            X = vectorise_store(self.store, ids, vocab, self._tag_cosines(ids), staff)
-            if not self.with_stack_features:
-                return X
-            return np.hstack([X, self.stack_inputs(ids)])
-        return _memo(self, ("features", id(vocab), self.with_stack_features), items, build,
-                     keep=vocab)
+            return vectorise_store(self.store, ids, vocab, self._tag_cosines(ids))
+        return _memo(self, ("features", id(vocab)), items, build, keep=vocab)
 
     def _predict_known_ids(self, ids: list[int], items: list[int]) -> np.ndarray:
         """_predict_known(rows) for the rows rows(items) builds (`ids`)."""
@@ -302,8 +232,7 @@ class UserModel:
             return self.lam * self.inner._predict_known_ids(ids, items) + (1 - self.lam) * st
         if self.ridge is None:           # too few ratings to fit anything
             return self.stack(ids)
-        pred = self.ridge.predict(self._features_ids(ids, items))
-        return pred + self.stack(ids) if self.on_residual else pred
+        return self.ridge.predict(self._features_ids(ids, items))
 
     def predict(self, items: list[int]) -> np.ndarray:
         """Raw score for each item (NaN for items the store does not know)."""
@@ -337,10 +266,7 @@ class UserModel:
 
 def _fit_ridge_part(model: UserModel, rows, ex, alpha):
     from ..model import choose_alpha
-    ids = [e.mal_id for e in ex]
     y = np.array([e.score for e in ex])
-    if model.on_residual:
-        y = y - model.stack(ids)
     w = np.array([e.weight for e in ex])
     model.vocab = build_vocabulary(rows)
     X = model._features(rows)
@@ -350,8 +276,8 @@ def _fit_ridge_part(model: UserModel, rows, ex, alpha):
 
 def fit_user(pop: PopulationModel, stacker: Ridge, store: ItemStore,
              scored: list[Example], implicit: list[Example] | None = None,
-             mode: str = "hierarchical", alpha: float | None = None,
-             blend_of: str = "augmented", blend_k: float = 40.0, blend_min_n: int = 40,
+             mode: str = "sized", alpha: float | None = None,
+             blend_k: float = 40.0, blend_min_n: int = 40,
              size_n0: float = 80.0, size_scale: float = 15.0,
              implicit_in_foldin: bool = False,
              listed: dict[int, float] | None = None,
@@ -390,60 +316,25 @@ def fit_user(pop: PopulationModel, stacker: Ridge, store: ItemStore,
         return model
 
     if mode == "blend":
-        model.inner = fit_user(pop, stacker, store, scored, implicit, mode=blend_of,
+        model.inner = fit_user(pop, stacker, store, scored, implicit, mode="personal",
                                alpha=alpha, implicit_in_foldin=implicit_in_foldin,
                                listed=listed)
-        chosen = _choose_lambda(pop, stacker, store, scored, implicit, blend_of, alpha,
+        chosen = _choose_lambda(pop, stacker, store, scored, implicit, alpha,
                                 blend_k, blend_min_n, implicit_in_foldin, holdout, criterion)
         model.lam = min(max(chosen, lam_min), lam_max)
         return model
 
-    from ..features import extra_columns
-    if "staff_aff" in extra_columns():
-        model.vocab = Vocabulary(extra=("staff_aff",))     # makes rows() fill it
     rows = model.rows([e.mal_id for e in examples])
     by_id = {e.mal_id: e for e in examples}
     ex = [by_id[r["mal_id"]] for r in rows]
-    trend = settings_level_trend()
-    if trend:
-        # how long before the newest rating each example was given; rows
-        # being predicted never carry it, so they are scored at today's level
-        dated = [e.at for e in ex if e.at is not None]
-        ref = max(dated) if dated else None
-        shift = None                        # Koren's curve and today's value on it
-        if trend == "koren" and dated:
-            # Koren (KDD 2009): dev_u(t) = sign(t - t_u) |t - t_u|^0.4 in days,
-            # t_u the user's mean rating date; shifted so today's level is 0
-            t_u = min(dated) + (sum(((d - min(dated)) for d in dated), dt.timedelta())
-                                / len(dated))
-
-            def dev(t):
-                days = (t - t_u).total_seconds() / 86_400.0
-                return math.copysign(abs(days) ** 0.4, days) / 10.0
-            shift = (dev, dev(ref))
-        for r, e in zip(rows, ex):
-            if ref is None or e.at is None:
-                r["age_y"] = 0.0
-            elif shift is not None:
-                r["age_y"] = shift[0](e.at) - shift[1]
-            else:
-                yrs = (ref - e.at).total_seconds() / 31_557_600.0
-                r["age_y"] = min(yrs, 3.0) if trend == "lin3" else math.log1p(max(yrs, 0.0))
     if len(ex) < 5:
         model.vocab = None
         return model
-    model.with_stack_features = mode in ("hierarchical", "augmented")
-    model.on_residual = mode == "hierarchical"
     _fit_ridge_part(model, rows, ex, alpha)
     return model
 
 
-def settings_level_trend() -> str:
-    from ..config import settings
-    return settings().level_trend
-
-
-def _choose_lambda(pop, stacker, store, scored, implicit, blend_of, alpha,
+def _choose_lambda(pop, stacker, store, scored, implicit, alpha,
                    k, min_n, implicit_in_foldin, holdout: str = "newest",
                    criterion: str = "mse") -> float:
     """How much to trust the personal-side model over the population stack.
@@ -472,7 +363,7 @@ def _choose_lambda(pop, stacker, store, scored, implicit, blend_of, alpha,
         return n / (n + k)
     parts = []                      # (personal, stack, truth) per validation set
     for tr, imp, va in _blend_splits(scored, implicit, holdout):
-        inner = fit_user(pop, stacker, store, tr, imp, mode=blend_of, alpha=alpha,
+        inner = fit_user(pop, stacker, store, tr, imp, mode="personal", alpha=alpha,
                          implicit_in_foldin=implicit_in_foldin)
         stk = fit_user(pop, stacker, store, tr, imp, mode="stack",
                        implicit_in_foldin=implicit_in_foldin)
@@ -580,18 +471,19 @@ def split_user(ratings: list[tuple], rng: np.random.Generator, test_frac: float 
 
 
 def fit_stacker(pop: PopulationModel, users: dict[int, list[tuple]], store: ItemStore,
-                seed: int = 0, extras: tuple[str, ...] | None = None) -> Ridge:
+                seed: int = 0) -> Ridge:
     """Learn how much to trust each population signal, from users the
     population model never saw.
 
     Each user's newest ratings are predicted from a random subset of their
     older ones, with the subset size drawn from 10 up to everything - so the
     weights reflect how reliable the signals are across list sizes, not just
-    for heavy users.
+    for heavy users. For the same reason every user counts the same, however
+    many ratings they are tested on: titles the population model does not know
+    are few here, and one person with 627 of the 1,895 (nearly all rated 1 to
+    3) once put every such title a point lower for everyone (docs/RESEARCH.md).
     """
-    from ..config import settings
-    extras = tuple(settings().stack_extras) if extras is None else tuple(extras)
-    X, y = [], []
+    X, y, share = [], [], []
     for u, ratings in sorted(users.items()):
         if len(ratings) < 10:
             continue
@@ -600,17 +492,15 @@ def fit_stacker(pop: PopulationModel, users: dict[int, list[tuple]], store: Item
         n = int(rng.choice([10, 25, 60, 150, 10_000]))
         train = [train[i] for i in rng.permutation(len(train))[:n]]
         r = {m: s for m, s, _ in train}
-        share = series_weights(r)
-        w = {m: recency_weight(a, cutoff) * share.get(m, 1.0) for m, _, a in train}
+        w = {m: recency_weight(a, cutoff) for m, _, a in train}
         fi = pop.fold_in(r, w)
-        taste = store.taste_vector(r, w) if "tag_cos" in extras else None
         items = [m for m, _, _ in test]
-        sig = extra_signals(fi.signals(items), fi, store, taste, items, extras)
-        X.append(stack_matrix(sig, items, store, extras))
+        X.append(stack_matrix(fi.signals(items), items, store))
         y.append(np.array([s for _, s, _ in test]) - fi.mu)
-    model = Ridge(alpha=5.0).fit(np.vstack(X), np.concatenate(y))
-    model.extras_ = extras  # pyright: ignore[reportAttributeAccessIssue] - read by stacker_extras
-    return model
+        share.append(np.full(len(items), 1.0 / len(items)))
+    weight = np.concatenate(share)
+    # mean 1, so alpha means what it means without weights
+    return Ridge(alpha=5.0).fit(np.vstack(X), np.concatenate(y), sample_weight=weight / weight.mean())
 
 
 # ------------------------------------------------------------- persistence --

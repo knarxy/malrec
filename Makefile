@@ -83,14 +83,19 @@ RSYNC_EXCLUDES := --exclude .venv --exclude app/node_modules/ --exclude app/dist
 	--exclude __pycache__/ --exclude .pytest_cache/ --exclude .ruff_cache/ \
 	--exclude '*.tsbuildinfo' --exclude .env --exclude malrec.dump \
 	--exclude .git --exclude .make.local --exclude .publish.local --exclude /audit/ \
-	--exclude .claude/ --exclude .venv-ui --exclude /sim-shots/
+	--exclude .claude/ --exclude .venv-ui --exclude /sim-shots/ --exclude /graphify-out/ \
+	--exclude /experiments/bench/data/ --exclude /experiments/bench/dump/
 
-.PHONY: dev-sync dev-up dev-lab dev-test bench bench-baseline bench-snapshot dev-ps dev-logs
+.PHONY: dev-sync dev-up dev-lab dev-test bench-sync bench bench-baseline bench-snapshot dev-ps dev-logs
 
 # code only; the dev .env (VPN bind address, secrets) lives on the server.
 # Files arrive owned by the remote user (root), not by the local uid: cron
-# and deploy run the scripts as root, so nobody else may own them.
+# and deploy run the scripts as root, so nobody else may own them. Files removed
+# here stay there (no --delete: .env, backups and logs live in that directory).
+# cron runs from /opt/malrec, so the testing branch never goes there.
 dev-sync:
+	@[ "$$(git rev-parse --abbrev-ref HEAD)" != testing ] || [ "$(DEV_DIR)" != /opt/malrec ] || \
+		{ echo "dev-sync would put the testing branch into the live tree $(DEV_DIR); set DEV_DIR"; exit 1; }
 	rsync -az --no-owner --no-group $(RSYNC_EXCLUDES) ./ $(DEV):$(DEV_DIR)/
 
 # migrations checked on a backup copy first, a fresh dump before they run;
@@ -98,7 +103,7 @@ dev-sync:
 dev-up: dev-sync
 	ssh $(DEV) '$(DEV_DIR)/scripts/deploy.sh'
 
-# e.g. make dev-lab CMD="python -u experiments/exp_final.py"
+# e.g. make dev-lab CMD="python -u -m experiments.bench --help"
 dev-lab: dev-sync
 	ssh -t $(DEV) 'cd $(DEV_DIR) && docker compose --profile lab run --rm lab $(CMD)'
 
@@ -109,14 +114,21 @@ dev-test: dev-sync
 
 # The ranking benchmark (experiments/bench.py): frozen data, production code,
 # compared with experiments/bench/baseline.json. Run before merging any
-# ranking change; exit 1 means something got measurably worse.
-BENCH = ssh $(DEV) 'cd $(DEV_DIR) && docker compose --profile lab run --rm -T --user root lab python -u -m experiments.bench
-bench: dev-sync
-	$(BENCH)'
-bench-baseline: dev-sync
+# ranking change; exit 1 means something got measurably worse. The baseline
+# has 300 whole lists and frozen live tables, so every run has them too. In a
+# tree of its own ($(BENCH_DIR), with the snapshot and the ranker caches), so
+# any branch can be measured and the live one is not touched. More arguments:
+#   make bench ARGS="--unread --tag x- --arm a:discover_novelty_weight=1.5"
+BENCH_DIR ?= /opt/malrec-testing
+BENCH = ssh $(DEV) 'cd $(BENCH_DIR) && docker compose -p malrec -f docker-compose.yml --env-file $(DEV_DIR)/.env --profile lab run --rm --no-deps -T --user root lab python -u -m experiments.bench --whole 300 --freeze
+bench-sync:
+	rsync -az --no-owner --no-group $(RSYNC_EXCLUDES) ./ $(DEV):$(BENCH_DIR)/
+bench: bench-sync
+	$(BENCH) $(ARGS)'
+bench-baseline: bench-sync
 	$(BENCH) --save-baseline'
-	scp -q $(DEV):$(DEV_DIR)/experiments/bench/baseline.json experiments/bench/baseline.json
-bench-snapshot: dev-sync
+	scp -q $(DEV):$(BENCH_DIR)/experiments/bench/baseline.json experiments/bench/baseline.json
+bench-snapshot: bench-sync
 	$(BENCH) --snapshot'
 
 dev-ps:

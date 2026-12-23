@@ -22,7 +22,7 @@ real-world effect can be read off once those windows have closed.
 Plus the active population model, its per-size range coverage, and the
 prospective check (the active model refitted as of the first recommendation,
 on the ratings given since) - the test a candidate model has to pass.
-The heavier population-level comparison is experiments/exp_audit.py.
+Comparisons on held-out users are the benchmark's (experiments/bench.py).
 """
 from __future__ import annotations
 

@@ -63,6 +63,14 @@ def positions(model, attr: str, ids) -> np.ndarray:
     return out
 
 
+def _pairs(user_ids: np.ndarray, item_ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Each (user, item) once, by user and item: as one integer a pair, a
+    third of the memory of np.unique on rows."""
+    span = int(item_ids.max(initial=0)) + 1
+    key = np.unique(user_ids.astype(np.int64) * span + item_ids)
+    return key // span, key % span
+
+
 class PopulationModel:
     def __init__(self, params: CFParams | None = None):
         self.p = params or CFParams()
@@ -116,10 +124,10 @@ class PopulationModel:
         user's viewing neighbourhood at all.
         """
         mask = np.isin(item_ids, self.items)
-        u_raw, i_raw = user_ids[mask], item_ids[mask]
-        pairs = np.unique(np.column_stack([u_raw, i_raw]), axis=0)
-        u_uniq, u = np.unique(pairs[:, 0], return_inverse=True)
-        i = np.searchsorted(self.items, pairs[:, 1])
+        us, ms = _pairs(user_ids[mask], item_ids[mask])
+        u_uniq, u = np.unique(us, return_inverse=True)
+        i = np.searchsorted(self.items, ms)
+        del us, ms
         B = sp.csr_matrix((np.ones(len(u)), (u, i)), shape=(len(u_uniq), len(self.items)))
         self.occ = self._similarity(B, B)
         log.info("co-occurrence model: %d users, %d list entries", len(u_uniq), len(u))
@@ -134,34 +142,39 @@ class PopulationModel:
         watch" baselines; used as a second relevance signal. Each item keeps
         only its `top_k` strongest incoming weights (dense B would be ~360 MB).
         """
-        pairs = np.unique(np.column_stack([user_ids, item_ids]), axis=0)
-        items, counts = np.unique(pairs[:, 1], return_counts=True)
+        us, ms = _pairs(user_ids, item_ids)
+        items, counts = np.unique(ms, return_counts=True)
         keep = items[counts >= min_users]
         if len(keep) > max_items:
             # the dense matrices grow with the square of this: the most-listed
             # `max_items` keep it near 1 GB each (float32) on a larger sample
             keep = np.sort(items[np.argsort(-counts, kind="stable")[:max_items]])
-        m = np.isin(pairs[:, 1], keep)
-        u = np.unique(pairs[m, 0], return_inverse=True)[1]
-        i = np.searchsorted(keep, pairs[m, 1])
+        m = np.isin(ms, keep)
+        u = np.unique(us[m], return_inverse=True)[1]
+        i = np.searchsorted(keep, ms[m])
+        del us, ms, m
         X = sp.csr_matrix((np.ones(len(u), dtype=np.float32), (u, i)),
                           shape=(u.max() + 1, len(keep)))
+        del u, i
         # Memory: each dense matrix is items^2 floats, so the Gram matrix is
         # inverted and turned into B in place, the top-K selection runs in
-        # column blocks (peak ~2 full matrices instead of ~4), and all of it is
+        # column blocks, and all of it is
         # float32 - plenty for a ridge-regularised inverse (lam = 400), half
         # the memory of float64.
         # X'X straight into a dense matrix, a block of columns at a time: as a
         # sparse product it held ~90M nonzeros on 3.5k users (3.5 GB peak).
         # The entries are co-occurrence counts, exact in float32.
         Xc, XT = X.tocsc(), X.T.tocsr()
+        del X
         nk = len(keep)
-        G = np.empty((nk, nk), dtype=np.float32)
+        G = np.empty((nk, nk), dtype=np.float32, order="F")     # LAPACK's order: no copy
         for c0 in range(0, nk, 1024):
             G[:, c0:c0 + 1024] = XT @ Xc[:, c0:c0 + 1024].toarray()
         del Xc, XT
         G[np.diag_indices_from(G)] += lam
-        # scipy's LAPACK inverse stays in float32 and works in G's own memory;
+        # scipy's LAPACK inverse stays in float32 and, given a matrix in
+        # Fortran order, works in its own memory (in C order it took three
+        # copies: 1.5 GB more at 11,000 items);
         # numpy.linalg.inv computes float32 in float64 with extra copies (+3 GB
         # on 10k items, experiments/prof_popmem.py)
         from scipy.linalg import inv

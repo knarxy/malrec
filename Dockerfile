@@ -1,6 +1,6 @@
 # exact base and exact dependency versions (requirements.lock, `make lock`):
 # a rebuild installs what was tested, not whatever is newest that day
-FROM docker.io/library/python:3.15.2-slim
+FROM docker.io/library/python:3.15.3-slim
 
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 

@@ -13,11 +13,10 @@ story chains merge outright; a title that hangs off a series joins it only
 when it hangs off exactly one. A short that links two series is attached to
 one of them and bridges nothing.
 
-Series also weight a user's ratings (`weights`): thirteen seasons of one
-show rated 10 are strong evidence of liking that show, but not thirteen
-pieces of evidence about its genres. Each entry counts 1 / n ** power, n the
-user's entries in that series (config.series_weight_power; 0 = off, as
-measured; the genre profile uses PROFILE_SERIES_POWER).
+Series also weight the ratings behind the profile's genres (`genre_lifts`):
+thirteen seasons of one show rated 10 are strong evidence of liking that show,
+but not thirteen pieces of evidence about its genres. Each entry counts
+1 / n ** PROFILE_SERIES_POWER, n the user's entries in that series.
 """
 from __future__ import annotations
 
@@ -197,20 +196,10 @@ def shares(ids: Iterable[int], series: dict[int, int], power: float) -> dict[int
     return {m: n[series.get(m, m)] ** -power for m in ids}
 
 
-def weights(ids: Iterable[int]) -> dict[int, float]:
-    """`shares` at the configured power; empty when it is off, so callers
-    use .get(m, 1.0)."""
-    from ..config import settings
-    power = settings().series_weight_power
-    if power <= 0:
-        return {}
-    return shares(ids, series_of(), power)
-
-
 GENRE_MIN_SERIES = 4
 # The profile weights series at its own, fixed power: it describes taste, so
-# one long show gets one show's say. series_weight_power stays 0 for the
-# ranking, where weighting cost accuracy on long lists (RESEARCH.md).
+# one long show gets one show's say. The ranking counts every rating: weighting
+# by series cost accuracy on long lists there (docs/RESEARCH.md).
 PROFILE_SERIES_POWER = 1.0
 
 

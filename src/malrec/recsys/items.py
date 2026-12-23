@@ -16,10 +16,9 @@ import logging
 from dataclasses import dataclass, field
 
 import numpy as np
-import scipy.sparse as sp
 
 from ..db import query
-from ..features import KEY_STAFF_ROLES, MIN_TAG_RANK, audience_stats
+from ..features import MIN_TAG_RANK
 
 log = logging.getLogger(__name__)
 
@@ -30,22 +29,13 @@ STATIC_SQL = """
            a.status, format_class(a.media_type) AS format_class,
            coalesce(f.franchise_id, a.mal_id) AS franchise_id,
            coalesce(tg.tags, '{}'::text[]) AS tag_names,
-           coalesce(tg.ranks, '{}'::int[]) AS tag_ranks,
-           a.mal_drop_rate, a.al_drop_rate, a.al_score_dist,
-           coalesce(sf.ids, '{}'::int[]) AS staff_ids,
-           coalesce(sf.roles, '{}'::text[]) AS staff_roles,
-           coalesce(sf.names, '{}'::text[]) AS staff_names
+           coalesce(tg.ranks, '{}'::int[]) AS tag_ranks
       FROM anime a
       LEFT JOIN franchise f ON f.mal_id = a.mal_id
       LEFT JOIN (SELECT mal_id, array_agg(tag ORDER BY tag) AS tags,
                         array_agg(rank ORDER BY tag) AS ranks
                    FROM anime_tag WHERE rank >= %(minrank)s GROUP BY mal_id) tg
              ON tg.mal_id = a.mal_id
-      LEFT JOIN (SELECT mal_id, array_agg(staff_id ORDER BY role, staff_id) AS ids,
-                        array_agg(role ORDER BY role, staff_id) AS roles,
-                        array_agg(name ORDER BY role, staff_id) AS names
-                   FROM anime_staff WHERE role = ANY(%(roles)s) GROUP BY mal_id) sf
-             ON sf.mal_id = a.mal_id
 """
 TAG_VEC_SQL = "SELECT mal_id, tag_vec FROM anime WHERE tag_vec IS NOT NULL"
 
@@ -72,8 +62,7 @@ def tag_vectors(ids: list[int] | None = None) -> dict[int, np.ndarray]:
         return {r["mal_id"]: r["tag_vec"].to_numpy() for r in cur.fetchall()}
 
 # Keys of a load_rows() row that depend on the user and are filled per user.
-_USER_KEYS = ("tag_cosine", "aff_mal", "aff_anilist", "franchise_best", "franchise_known",
-              "staff_aff")
+_USER_KEYS = ("tag_cosine", "aff_mal", "aff_anilist", "franchise_best", "franchise_known")
 
 
 @dataclass
@@ -85,11 +74,10 @@ class Content:
     for a title the store does not know (the paths' defaults)."""
     pos: dict[int, int]                      # mal_id -> row position
     num: np.ndarray                          # (n, 5) vectorise's consensus block
-    stack: np.ndarray                        # (n + 1, 5) stack_matrix's mal, al, pop, drop, polar
+    stack: np.ndarray                        # (n + 1, 3) stack_matrix's mal, al, pop
     genres: list[frozenset]                  # non-demographic genres, for the unfamiliar risk
-    _tokens: dict = field(default_factory=dict)   # content_staff -> Tokens
+    _tokens: Tokens | None = None
     _tags: Tokens | None = None
-    _extra: dict = field(default_factory=dict)    # extra column -> (n,) values
     _long: dict = field(default_factory=dict)     # year -> (n + 1,) long-series flags
     _lut: np.ndarray | None = None                # mal_id -> position, len(rows) unknown
     _columns: dict = field(default_factory=dict)  # column() by key
@@ -118,8 +106,6 @@ class ItemStore:
     vec_ids: np.ndarray                      # items that have a tag vector
     vecs: np.ndarray                         # (n, 256) L2-normalised tag vectors
     vec_index: dict[int, int] = field(default_factory=dict)
-    staff: sp.csr_matrix | None = None       # items x key staff, binary
-    staff_row: dict[int, int] = field(default_factory=dict)
     _content: Content | None = field(default=None, repr=False, compare=False)
 
     def changed(self) -> None:
@@ -145,17 +131,17 @@ class ItemStore:
                         for r in rows])
         return self._content
 
-    def tokens(self, staff: bool) -> Tokens:
-        """Every title's categorical tokens (features._cat_tokens) as ids."""
+    def tokens(self) -> Tokens:
+        """Every title's categorical tokens (features.cat_tokens) as ids."""
         c = self.content()
-        if staff not in c._tokens:
+        if c._tokens is None:
             from ..features import cat_tokens
             names: dict[str, int] = {}
-            per = [[names.setdefault(t, len(names)) for t in cat_tokens(r, staff)]
+            per = [[names.setdefault(t, len(names)) for t in cat_tokens(r)]
                    for r in self.rows.values()]
-            c._tokens[staff] = Tokens(names, np.cumsum([0] + [len(p) for p in per]),
-                                      np.array([t for p in per for t in p], dtype=np.intp))
-        return c._tokens[staff]
+            c._tokens = Tokens(names, np.cumsum([0] + [len(p) for p in per]),
+                               np.array([t for p in per for t in p], dtype=np.intp))
+        return c._tokens
 
     def tags(self) -> Tokens:
         """Every title's tags as ids, valued rank / 100 (the last of a name
@@ -174,14 +160,6 @@ class ItemStore:
                              np.array([t for p in per for t, _ in p], dtype=np.intp),
                              np.array([v for p in per for _, v in p], dtype=np.float64))
         return c._tags
-
-    def extra_column(self, key: str) -> np.ndarray:
-        """A row key as vectorise reads an extra column of it: value or 0.0."""
-        c = self.content()
-        if key not in c._extra:
-            c._extra[key] = np.array([float(r.get(key) or 0.0) for r in self.rows.values()],
-                                     dtype=np.float64)
-        return c._extra[key]
 
     def column(self, key: str, fn) -> np.ndarray:
         """fn(row) per title as float64, fn({}) past the end (a title the
@@ -220,66 +198,17 @@ class ItemStore:
         rows = {}
         vec_ids, vecs = [], []
         tag_vec = tag_vectors(ids)
-        for r in query(sql, {"minrank": MIN_TAG_RANK, "ids": ids,
-                             "roles": list(KEY_STAFF_ROLES)}):
+        for r in query(sql, {"minrank": MIN_TAG_RANK, "ids": ids}):
             tv = tag_vec.get(r["mal_id"])
             if tv is not None:              # in the catalogue's order, as before
                 vec_ids.append(r["mal_id"])
                 vecs.append(tv)
-            r.update(audience_stats(r.pop("mal_drop_rate"), r.pop("al_drop_rate"),
-                                    r.pop("al_score_dist")))
             rows[r["mal_id"]] = r
         v = np.vstack(vecs) if vecs else np.zeros((0, 256), dtype=np.float32)
         store = cls(rows=rows, vec_ids=np.array(vec_ids), vecs=v,
                     vec_index={m: i for i, m in enumerate(vec_ids)})
-        store._index_staff()
         log.info("item store: %d anime, %d with tag vectors", len(rows), len(vec_ids))
         return store
-
-    def _index_staff(self) -> None:
-        """Items x people matrix over the key creative roles, for staff_signal."""
-        mids = [m for m, r in self.rows.items() if r.get("staff_ids")]
-        people = sorted({p for m in mids for p in self.rows[m]["staff_ids"]})
-        col = {p: k for k, p in enumerate(people)}
-        ri, ci = [], []
-        for k, m in enumerate(mids):
-            for p in set(self.rows[m]["staff_ids"]):
-                ri.append(k); ci.append(col[p])
-        self.staff = sp.csr_matrix((np.ones(len(ri)), (ri, ci)), shape=(len(mids), len(people)))
-        self.staff_row = {m: k for k, m in enumerate(mids)}
-
-    def staff_signal(self, rated: list[int], dev: np.ndarray, w: np.ndarray,
-                     items: list[int], shrink: float = 2.0) -> np.ndarray:
-        """How the user rated other work by the same key people.
-
-        For each item: the weighted mean of the user's deviations over the rated
-        titles that share a director, series writer or original creator with
-        it, shrunk toward 0 by `shrink` pseudo-titles. `dev` is whatever the
-        caller considers a deviation (bias-free residual, or score minus mean).
-        An item's own rating never counts toward itself, so the value is safe
-        to use on training rows.
-        """
-        out = np.zeros(len(items))
-        if self.staff is None or not len(rated):
-            return out
-        rk = [(k, self.staff_row[m]) for k, m in enumerate(rated) if m in self.staff_row]
-        ik = [(k, self.staff_row[m]) for k, m in enumerate(items) if m in self.staff_row]
-        if not rk or not ik:
-            return out
-        r_pos, r_rows = zip(*rk)
-        i_pos, i_rows = zip(*ik)
-        C = (self.staff[list(i_rows)] @ self.staff[list(r_rows)].T).tocoo()
-        rated_ids = np.array([rated[k] for k in r_pos])
-        item_ids = np.array([items[k] for k in i_pos])
-        keep = item_ids[C.row] != rated_ids[C.col]          # leave one out
-        rows, cols = C.row[keep], C.col[keep]
-        wv = np.asarray(w, dtype=float)[list(r_pos)]
-        dv = np.asarray(dev, dtype=float)[list(r_pos)]
-        num = np.bincount(rows, weights=wv[cols] * dv[cols], minlength=len(ik))
-        den = np.bincount(rows, weights=wv[cols], minlength=len(ik))
-        tot = den + shrink
-        out[list(i_pos)] = np.divide(num, tot, out=np.zeros_like(num), where=tot > 0)
-        return out
 
     def taste_vector(self, ratings: dict[int, float], weights: dict[int, float]) -> np.ndarray | None:
         """numpy twin of SQL user_taste_vector(): recency-weighted,
@@ -297,12 +226,10 @@ class ItemStore:
         n = np.linalg.norm(v)
         return (v / n) if n > 0 else None
 
-    def user_rows(self, ids: list[int], taste: np.ndarray | None,
-                  staff_aff: np.ndarray | None = None) -> list[dict]:
-        """load_rows()-compatible rows for these items, for one user.
-        `staff_aff` is staff_signal() for exactly `ids`, when the caller uses it."""
+    def user_rows(self, ids: list[int], taste: np.ndarray | None) -> list[dict]:
+        """load_rows()-compatible rows for these items, for one user."""
         out = []
-        for k, m in enumerate(ids):
+        for m in ids:
             base = self.rows.get(m)
             if base is None:
                 continue
@@ -312,7 +239,5 @@ class ItemStore:
             row["franchise_known"] = False
             if taste is not None and m in self.vec_index:
                 row["tag_cosine"] = float(self.vecs[self.vec_index[m]] @ taste)
-            if staff_aff is not None:
-                row["staff_aff"] = float(staff_aff[k])
             out.append(row)
         return out

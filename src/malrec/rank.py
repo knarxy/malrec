@@ -646,8 +646,7 @@ def attach_evidence(user_id: int, cands: list[Candidate]) -> None:
 # genuinely personal pick from "this is simply a well-regarded show".
 
 # Features that say nothing about this particular user.
-CONSENSUS_FEATURES = {"mal_mean", "al_score", "mal_log_scorers", "al_log_favs", "mal_log_pop",
-                      "drop_c", "polar_c"}
+CONSENSUS_FEATURES = {"mal_mean", "al_score", "mal_log_scorers", "al_log_favs", "mal_log_pop"}
 # Features that come from what the user has already watched and rated.
 AFFINITY_FEATURES = {"aff_mal", "aff_anilist", "franchise_best", "franchise_known", "tag_cosine"}
 
@@ -662,7 +661,6 @@ _FIXED_LABELS = {
     "franchise_best": "from a franchise you already like",
     "franchise_known": "from a franchise you already know",
     "tag_cosine": "matches your tag profile",
-    "staff_aff": "by people whose work you rate highly",
 }
 
 _SOURCE_LABELS = {"manga": "manga adaptation", "light_novel": "light-novel adaptation",
@@ -682,14 +680,6 @@ def _label(name: str, value: float = 0.0) -> str | None:
     """
     if name == "mal_log_pop":
         return "a popular title" if value < 0 else "under the radar"
-    if name == "drop_c":
-        return "rarely dropped" if value < 0 else "often dropped"
-    if name == "polar_c":
-        return "divides opinion" if value > 0 else "broadly liked"
-    for prefix, verb in (("dir:", "directed by"), ("wri:", "written by"),
-                         ("orig:", "based on the work of"), ("mus:", "music by")):
-        if name.startswith(prefix):
-            return f"{verb} {name[len(prefix):]}"
     if name in _FIXED_LABELS:
         return _FIXED_LABELS[name]
     if name.startswith("g:"):
@@ -702,7 +692,7 @@ def _label(name: str, value: float = 0.0) -> str | None:
         return _TYPE_LABELS.get(name[3:])
     if name.startswith("len:"):
         return f"{name[4:]} episodes"
-    if name.startswith("dec:"):                 # five-year buckets (features._cat_tokens)
+    if name.startswith("dec:"):                 # five-year buckets (features.cat_tokens)
         y = int(name[4:])
         return f"{y}–{y + 4}"
     if name.startswith("rt:"):

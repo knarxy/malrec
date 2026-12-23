@@ -89,31 +89,6 @@ class Settings(BaseSettings):
     recency_half_life_years: float = 0.5
     recency_floor: float = 0.05
 
-    # The recommendation graph is a strong retriever and the best source of
-    # explanations, but as a model *feature* it does not survive contact with
-    # the candidate set: affinity averages 0.082 across the user's own rated
-    # anime and 0.0014 across candidates, a 50x shift, so the learned weight is
-    # calibrated to a distribution that never occurs at scoring time. Measured
-    # over 8 temporal holdouts, switching it off improved Spearman in 6 of them
-    # (mean +0.015). Re-check with `malrec ablate` if the feature set changes.
-    use_affinity_features: bool = False
-
-    # Content signals from the full fetch, each off until it has shown a
-    # measured gain (experiments/exp_signals.py):
-    #   content_staff      director / writer / creator / composer as tokens
-    #   content_audience   drop rate and score polarisation as numeric columns
-    #   content_staff_aff  how the user rated other work by the same people
-    #   stack_extras       the same signals offered to the population stacker
-    content_staff: bool = False
-    content_audience: bool = False
-    content_staff_aff: bool = False
-    stack_extras: tuple[str, ...] = ()
-    # The user's rating level as a slow trend in time, learned by the personal
-    # model next to their taste, with predictions at today's level: "" (off),
-    # "lin3" (linear in years, capped at 3), "log" (log1p of years) or
-    # "koren" (sign(t - t_u)|t - t_u|^0.4 in days, Koren KDD 2009).
-    # See experiments/exp_signals.py (level variants).
-    level_trend: str = ""
     # Rating round: how the next card is chosen. Simulated on held-out users
     # (experiments/exp_elicit.py, 2026-09-27): after 15 ratings "popular"
     # doubled recall@50 (.120 -> .239) and beat "smart" (P(seen) x spread of
@@ -216,43 +191,49 @@ class Settings(BaseSettings):
     # Remeasured with the learned order (2026-10-26, results_round3): off,
     # Safe Bets loses the older liked titles (their recall -.008 at 400
     # entries, a gated loss; the reference profile's recall@50 -.021, 4 of 8
-    # splits) - it is what keeps the long-run taste in the tab. 0.5 in compose.
-    safe_bets_memory_mix: float = 0.0
-    # Safe Bets guards (experiments/exp_toplist.py rounds 5-6): the
-    # long-memory adjustment is clipped to +-cap points (0 = no cap), and
-    # nothing the current model predicts more than `floor` below the user's
-    # own mean is a safe bet (-99 = no floor). Mahouka (6.90, mean 7.51)
-    # reached #8 on a +0.65 memory adjustment alone. Cap 0.15, two user
-    # splits: reference profile top-10 hits .225 -> .263 / .275 -> .300,
-    # held-out users within noise. The floor showed no benefit: off.
+    # splits). On 1,949 held-out lists of the renewed sample (results_tune_
+    # 2026-12-22.txt) it is worth about 1 %: off, the two tabs together find
+    # that much less (any2_r50 z -2.1), the older liked titles too.
+    safe_bets_memory_mix: float = 0.5
+    # Safe Bets' guard (experiments/exp_toplist.py rounds 5-6): the
+    # long-memory adjustment is clipped to +-cap points (0 = no cap). Mahouka
+    # (6.90, mean 7.51) reached #8 on a +0.65 memory adjustment alone. Cap
+    # 0.15, two user splits: reference profile top-10 hits .225 -> .263 /
+    # .275 -> .300, held-out users within noise.
     safe_bets_memory_cap: float = 0.15
-    safe_bets_floor: float = -99.0
     # Safe Bets' order mixed with a learned one (recsys/ltr.py), this share
     # of it (0 = off, 0.5 = the MIX of experiments/exp_ltr.py: recall@50
     # +0.020-0.027 and hit@10 +0.04-0.09 at 25/150/400 entries, reference
     # profile hit@10 +0.11, lists more popular - median rank #154 -> #66 for
     # the reference profile). Needs a ranker for the active population
     # model (malrec ranker train); without one the hand-tuned key applies.
-    order_ranker_weight: float = 0.0
+    # On 800 unread whole lists (results_audit_2026-12-22.txt) two thirds of
+    # what it finds is taken from Discover's top 10, the liked titles stand no
+    # better, and the top 10 has twice the bad picks it has without it.
+    # .25 (results_tune_2026-12-22.txt) loses 5 hits in 100 top tens, saves
+    # less than one bad pick, and Discover gets back half of the hits: it stays
+    # (the owner, 2026-12-22).
+    order_ranker_weight: float = 0.5
     # Below this many ratings Safe Bets orders by its learned order alone
     # (ltr.mix_weight): at 25 entries the whole share finds more (recall@50
     # +.014, hit@10 +.017) and so do the three tabs together (+.011), with
     # Discover within noise; from 150 entries on it only moves new titles
     # over from Discover (benchmark at one cutoff, 2026-11-08). 0 = off.
-    order_ranker_short: int = 0
+    order_ranker_short: int = 40
     # Safe Bets for what the user will like (owner, 2026-12-05: Safe Bets by
     # "liked", Discover by "found"): the first safe_bets_liked_pool titles of
     # its key - what the user is likely to start - reordered by
     # (1 - w) z(key) + w z(prediction) (rank.liked_shift). Order only: no
-    # ranker trains on it, the fingerprint stays. 0 = off.
-    safe_bets_liked: float = 0.0
-    safe_bets_liked_pool: int = 150
-    # The learned order's training labels weighted against popularity
-    # (recsys/ltr.py, inverse_propensity): 0 = plain labels. 0.5 and 1 lifted
-    # Safe Bets' IPS recall@50 (+.006-.011 at 150/400 entries) by taking the
-    # lesser-known hits Discover showed (its IPS recall -.005 to -.011): a
-    # shift between tabs, not a gain (exp_blend.py, 2026-10-11). Off.
-    order_ranker_ips: float = 0.0
+    # ranker trains on it, the fingerprint stays. 0 = off. Among what users
+    # rated or dropped later, liked ones further up (lauc +.020 / +.034 / +.025
+    # at 150 / 400 / whole lists), like50 +.02 to +.035; its top 10 finds ~.01
+    # fewer, which Discover then shows. 1.0 or 0.7 lose Safe Bets' finding past
+    # the guard (results_liked_2026-12-05.txt). On 800 whole lists no earlier
+    # run had read (results_audit_2026-12-22.txt) the gain holds (lauc +.011, a
+    # quarter fewer bad picks in the top 10) and the price is higher: hit@10
+    # -14 %, recall@50 -11 %, both tabs' recall@50 together -3 % (z -1.5).
+    safe_bets_liked: float = 0.5
+    safe_bets_liked_pool: int = 300
     # Learned orders for Discover and Hidden Gems (each its own ranker); 0 = off.
     # 0.5 (exp_blend.py, 2026-10-11): Discover recall@50 +.015/+.015/+.024 at
     # 25/150/400 entries, reference profile .038 -> .091; Hidden Gems recall@50
@@ -262,10 +243,16 @@ class Settings(BaseSettings):
     # titles at most a year old (their recall +.020 to +.025) while the older
     # liked titles' fell (-.008 at 400 entries) and the top 20 got ten points
     # newer - the drift the age balance is there against. Not taken on plain
-    # labels; with age-balanced ones (below) Discover runs at 0.75 (compose).
-    discover_ranker_weight: float = 0.0
+    # labels; with age-balanced ones (below) Discover runs at 0.75.
+    # Hidden Gems by the hand key alone again (2026-12-05): its learned order at
+    # 1 had been measured while the benchmark's item store read the live
+    # catalogue; without that, 0 finds more of the liked gems - recall@50 +.016 /
+    # +.018 / +.028 at 150 / 400 entries / whole lists - and no other tab moves
+    # (results_liked_2026-12-05.txt).
+    discover_ranker_weight: float = 0.75
     gems_ranker_weight: float = 0.0
-    # Discover's and Hidden Gems' rankers trained on age-balanced labels
+    # Discover's and Hidden Gems' rankers (not Safe Bets': it lost recall and
+    # hit@10 at every size) trained on age-balanced labels
     # (recsys/ltr.py age_weights): a liked title counts (habit share of its
     # age / its share of the liked future titles) ** this; 0 = plain labels.
     # Production-pool benchmark (2026-10-25, results_agebalance_2026-10-25.txt),
@@ -278,41 +265,28 @@ class Settings(BaseSettings):
     # Discover at 0.5 total recall fell. Hidden Gems at 0.75 nearly doubled
     # its bad picks at 400 entries.
     ranker_age_balance: float = 1.0
-    # The same for Hidden Gems alone (negative: as ranker_age_balance) and for
-    # Safe Bets (0: plain labels). The balance follows each user's own habit:
-    # someone who rarely watches older titles gets little weight on them.
-    # Measured (2026-10-26, results_round3): Safe Bets at 1.0 lost recall and
-    # hit@10 at every size for older titles - Discover took the new ones it
-    # gave up; Hidden Gems on plain labels lost its older titles at 400.
-    gems_age_balance: float = -1.0
-    safe_bets_age_balance: float = 0.0
-    # Train the learned orders as they are served (recsys/ltr.py train,
-    # as_served): each query on the pool production shows (recsys/pool.py)
-    # and the list as it stood at the cutoff, Discover's against Safe Bets'
-    # learned list, each user with a random stream of their own. Measured on
-    # the production-pool benchmark (2026-10-24, 300 users a size,
-    # results_ranker_pool_2026-10-24.txt): Safe Bets and Hidden Gems within
-    # noise, Discover recall@50 -.005 / -.007 at 150 / 400 entries (hit@10
-    # -.015 at 400) - no gain anywhere, so off.
-    ranker_train_as_served: bool = False
     # Hidden Gems' pool (recsys/popularity.py): 'grown' = past #1,200 by the
     # member count a title of its age is on course for, past #2,000 while
     # under a year old; 'rank' = MAL's raw rank past #1,200 (until 2026-10).
-    # gems_skip_safe_bets: the benchmark's arm that leaves Safe Bets' top N
-    # out of Hidden Gems (measured: costs the best hits,
-    # results_gems_2026-10-20.txt); production does not read it.
     gems_popularity: str = "grown"
-    gems_skip_safe_bets: int = 0
-    # Hidden Gems' novelty weight in the rerank (surfaces.SurfaceSpec.novelty;
-    # Discover's is 1.0): set before the tab had a learned order, which the
+    # Hidden Gems' novelty weight in the rerank (surfaces.SurfaceSpec.novelty):
+    # set before the tab had a learned order, which the
     # rerank applies after. 1.5 and 1.0 measured (2026-10-26, results_round3):
     # within noise on every gated metric (1.0: hit@10 at 400 entries +.007,
-    # not decided), so it stays.
-    gems_novelty_weight: float = 2.2
+    # not decided). 3.0 finds 1 to 2 % more of the lesser known for Discover, on
+    # both halves of the held-out users (results_tune_2026-12-22.txt).
+    gems_novelty_weight: float = 3.0
     # Discover's novelty weight in the rerank: the tab's discovery dial,
     # points of the order key for a title past popularity #5,000 over one in
-    # the top ten (rank.novelty). Was a constant 1.0 in surfaces.SPECS.
-    discover_novelty_weight: float = 1.0
+    # the top ten (rank.novelty). The tab is judged by what it finds that you
+    # would hardly find yourself (popularity-weighted recall, ips50): 2.0
+    # against 1.0 +.010 / +.026 / +.013 / +.015 at 25 / 150 / 400 entries /
+    # whole lists; 1.5 finds less (+.009 to +.021) but treats the reference
+    # profile better (its Discover recall +.033 against +.002)
+    # (results_liked_2026-12-05.txt). "The older liked titles not worse" did
+    # not hold on 800 unread whole lists: 14 % fewer of them at 2.0 than at
+    # 1.0, for 15 % more of the lesser known (results_audit_2026-12-22.txt).
+    discover_novelty_weight: float = 2.0
     # One discovery tab: every Nth slot of Discover is the next of Hidden Gems'
     # own list (its pool, its learned order), which is then no tab of its own;
     # 0: two tabs. Every 3rd: at 400 entries Discover's recall@50 .051 ->
@@ -320,36 +294,35 @@ class Settings(BaseSettings):
     # the reference profile's top 10 too (bench.py, un_T's dmix3,
     # 2026-11-08). One learned order over both pools found hardly more than
     # Discover alone (dg_T): Hidden Gems' strength is its own pool.
-    discover_gems_every: int = 0
+    discover_gems_every: int = 3
     # The order of Up Next and of Side Stories (surfaces.continuation_order):
     # "served" by the prediction (Up Next's half anchored on the prequel's
     # score), "newest" the latest continuation first, "blend" the two
     # averaged by rank, "fresh" the prediction plus a point for a title that
     # began airing today, fading over a year; Up Next also "learned"
-    # (recsys/next_order.py, `malrec ranker train`; "fresh" until trained).
-    next_up_order: str = "served"
-    side_stories_order: str = "served"
+    # (recsys/next_order.py, `malrec ranker train`; "fresh" until trained): of
+    # the continuations users began next its first 5 hold 65-66 %, "fresh" 53 %,
+    # "served" 40 %, the liked ones +.05 to +.07 over "fresh" (2026-11-08).
+    next_up_order: str = "learned"
+    side_stories_order: str = "fresh"
     # Points off the order key, at most, for a title the user has had on
     # screen on many days without acting on it (surfaces.passed_over): the
     # top of a discovery tab turns over, slowly, instead of showing the same
     # titles for weeks. Not in Safe Bets; 1.0 until 2026-11-15, which
     # reshuffled the lists daily. 0 turns it off.
     passed_over_penalty: float = 0.3
-    # Safe Bets: points off the order key for a title the user has surely come
-    # across and let pass - per log10 step it sits inside the
-    # surfaces.KNOWN_RANK most popular, two or more years after its release,
-    # times the ranking share (thin lists are left alone: for them the popular
-    # titles are the find). Applied like passed_over, after the learned order,
-    # so no ranker depends on it. On the benchmark's users the old, popular
-    # slots earn their place (liked later as often as the rest), so this is a
-    # choice of what a find is, not a gain: at 0.15 nothing the gate counts
-    # moves and the liked titles outside the 300 best known gain a little; from
-    # 0.3 the older liked titles go (results_objective_2026-11-12.txt). 0 = off.
-    known_penalty: float = 0.0
     # The learned orders' labels: with > 0 a title the user went on to rate a
     # point under their mean, or to drop, ranks below one never rated (the
     # gain of "never rated"; recsys/ltr.py _labels). 0: both are a 0.
+    # The stricter, the less Discover finds (results_tune_2026-12-22.txt): 0
+    # against .25 20.6 hits in 100 top tens instead of 19.1 and 7.5 bad picks
+    # instead of 6.5; .5 a fifth fewer hits (first half of the users only).
     ranker_dislike_gain: float = 0.25
+    # A drop without a score (59 % of the sample's) is such a title too. Off,
+    # it stays out of the training queries as one already on the list. On,
+    # Discover finds 6 % less (z -1.9) with as many bad picks, Safe Bets does
+    # not move (same file).
+    ranker_unscored_drops: bool = False
     # The learned orders of these tabs (comma-separated: safe_bets, discover,
     # hidden_gems; or "all") also see the population model's parts apart
     # (ltr.SIGNAL_FEATURES): kNN and MF deviation, how much of the user's
@@ -357,9 +330,8 @@ class Settings(BaseSettings):
     # own - not only the blend (pred_pop) and the mixed relevance (rel_z).
     # Every tab's with them: Safe Bets' finds more (recall@50 +.009 at 25 and
     # 150 entries), Hidden Gems' top 10 at 400 entries less (hit@10 -.020)
-    # (bench.py --asof 182, s_T, 2026-11-08); Safe Bets' alone in compose
-    # (sigsb_T).
-    ranker_signal_features: str = ""
+    # (bench.py --asof 182, s_T, 2026-11-08); so Safe Bets' alone (sigsb_T).
+    ranker_signal_features: str = "safe_bets"
     # The learned orders learn only from titles that had begun airing by each
     # training user's cutoff (ltr.aired_by), as the tabs can only show those.
     # Off, a query also holds the shows that came out after it, with the
@@ -378,6 +350,10 @@ class Settings(BaseSettings):
     # rated since then the labels (ltr.train_windows); 0 = each user's own
     # split (newest 20 % of their ratings), which puts the median training
     # query years back, with today's popularity, score and co-watching.
+    # 182 on the renewed sample (results_tune_2026-12-22.txt): Discover's top 10
+    # has 59 % more hits and 63 % more bad picks, because 43 instead of 30 % of
+    # its first 20 titles are at most a year old; Safe Bets finds 4 % fewer
+    # older liked ones. The owner decided against it (12-23).
     ranker_train_window_days: int = 0
     # How many such windows, back to back (the newest ending now): each user
     # makes a query in every window they rated >= 3 titles in. One window
@@ -400,9 +376,6 @@ class Settings(BaseSettings):
     # learned orders, the display calibration); the same results at any
     # number. 1: in the calling process. The lab sets its CPU count.
     train_workers: int = 1
-    # Discover's own popularity correction of its learned order's labels
-    # (ltr.ranker_ips); negative: order_ranker_ips, as for the other tabs
-    discover_ranker_ips: float = -1.0
     # Share of the risk term in Safe Bets' hand-built key; the learned order
     # reads the risk parts as features whatever this is. 0 (risk left to the
     # ranker alone) cost recall@50 -.008 at 400 entries (exp_blend.py,
@@ -412,8 +385,9 @@ class Settings(BaseSettings):
     relevance_ease: bool = True
 
     # Which user model ships - see recsys/hybrid.py for the modes and
-    # experiments/exp_arch.py for how they compare. Set from the evaluation.
-    model_mode: str = "personal"
+    # experiments/exp_arch.py for how they compare. Without a population model
+    # (before `malrec population fit`) an account gets the personal one alone.
+    model_mode: str = "sized"
 
     # Implicit signal: the unscored half of a list is still an opinion.
     # Offsets are relative to the user's recency-weighted mean and are global
@@ -449,10 +423,8 @@ class Settings(BaseSettings):
     # standard deviation of co-occurrence relevance (see rank.relevance_bonus).
     # relevance_weight applies in proportion to the population share (thin
     # lists); relevance_weight_personal to long histories, bounded at +-2 sd.
-    # The latter defaults to 0 so an established profile's lists do not shift
-    # toward the mainstream unless its owner opts in.
     relevance_weight: float = 0.5
-    relevance_weight_personal: float = 0.0
+    relevance_weight_personal: float = 0.5
     novelty_weight: float = 1.0      # "balanced", chosen by the user
     # In-app reactions count for learn.learn_weights from this day on (ISO
     # date or time; empty: all): when the lists change, the counter starts
@@ -466,16 +438,11 @@ class Settings(BaseSettings):
     # below all of them so a working model always gets the full setting.
     novelty_ref_sd: float = 0.30
     diversity_weight: float = 0.07    # fallback when no genre profile is known
-    # How much a series' entries count as evidence of taste: each entry
-    # weighs 1 / n ** this, n the user's entries in that series
-    # (recsys/series.py). Thirteen seasons of one show rated 10 say "loves this
-    # show", not thirteen times "loves its genres". 0 = every entry counts
-    # fully. Applies to the user model's ratings and listed titles and the
-    # population stacker's training lists. Off: 0.5 and 1 cost Discover and
-    # Hidden Gems accuracy on long lists (2026-10-15). The genre profile
-    # weights series on its own (series.PROFILE_SERIES_POWER).
-    series_weight_power: float = 0.0
-    # Calibrated re-ranking strength (Steck 2018); 0 = the old overlap penalty
+    # Calibrated re-ranking strength (Steck 2018); 0 = the old overlap penalty.
+    # Not to be measured apart from age_calibration: relevance counts
+    # (1 - this) in the greedy step, so a lower value also weakens the age
+    # term (0.7 -> 0: to a third), and without the age term there are no
+    # blocks, so the genre mix picks the titles but not the first ten.
     genre_calibration: float = 0.7
     # The same for the age mix (rank.age_mix: how old titles were when the
     # user watched them): the weight of its KL term in Safe Bets, Discover and
@@ -484,7 +451,7 @@ class Settings(BaseSettings):
     # top 20's age mix from the user's own fell by about half on every tab
     # (Safe Bets .29-.33 -> .15-.18 at 25/150/400 entries) while recall@50
     # rose (+.023/+.009/+.005); at 2, recall gives part of that back.
-    age_calibration: float = 0.0
+    age_calibration: float = 1.0
     # The aim's weight on titles at most a year old (rank.age_aim): 1 = the
     # user's own mix. A seasonal watcher's mix is mostly this year's shows,
     # which This Season already lists; below 1 the discovery tabs aim at
@@ -497,7 +464,7 @@ class Settings(BaseSettings):
     # many titles (0 = the whole list, as measured in exp_calib.py). Without
     # blocks the calibrated set is right but its newest titles still sort to
     # the top: the visible top 20 hardly changed.
-    calibration_block: int = 0
+    calibration_block: int = 20
 
     @property
     def conninfo(self) -> str:

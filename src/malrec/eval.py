@@ -1,4 +1,7 @@
-"""Offline evaluation.
+"""Offline evaluation of the personal model alone (model.TasteModel: `malrec
+evaluate`, `tune-recency`, `tune-implicit`, `compare-algos`). What an account
+is served - the blend with the population model, the ranking - is measured by
+the benchmark (experiments/bench.py).
 
 The primary metric is a TEMPORAL holdout: train on the user's older ratings,
 predict their most recent ones. Random K-fold is also available but must not be
@@ -15,7 +18,6 @@ from __future__ import annotations
 
 import logging
 import math
-from dataclasses import dataclass
 
 import numpy as np
 from sklearn.linear_model import Ridge
@@ -26,12 +28,6 @@ from .db import query
 from .features import build_vocabulary, implicit_rows, load_rows, vectorise
 
 log = logging.getLogger(__name__)
-
-
-@dataclass
-class Split:
-    train_ids: list[int]
-    test_ids: list[int]
 
 
 def _rated_in_time_order(user_id: int) -> list[dict]:

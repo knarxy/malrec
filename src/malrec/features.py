@@ -8,7 +8,7 @@ Feature groups, in the order they are concatenated:
     cat   MAL genres, studios, source, media type, rating, length, era
     tag   AniList weighted tags (value = relevance/100, not binary)
     num   consensus signals from both sites
-    aff   recency-weighted affinity to what the user already rated
+    aff   four retired affinity columns, always 0, and the tag cosine
 """
 from __future__ import annotations
 
@@ -27,84 +27,24 @@ log = logging.getLogger(__name__)
 MIN_CAT_COUNT = 3       # a feature seen once is memorisation, not signal
 MIN_TAG_RANK = 40
 
-# The creative roles that plausibly carry taste: who directed it, who shaped
-# the story, whose work it adapts. (Music is kept for tokens only.)
-KEY_STAFF_ROLES = ("Director", "Series Composition", "Original Creator", "Script", "Music")
-_STAFF_PREFIX = {"Director": "dir", "Series Composition": "wri", "Script": "wri",
-                 "Original Creator": "orig", "Music": "mus"}
-# roles whose people feed the staff-affinity signal
-AFFINITY_ROLES = {"Director", "Series Composition", "Original Creator"}
-
-
-def audience_stats(mal_drop: float | None, al_drop: float | None,
-                   al_score_dist: dict | None) -> dict:
-    """Two audience facts, centred and scaled to roughly unit spread over the
-    candidate pool (medians: drop rate 4.4%, score sd 1.78 points).
-
-    drop_c   log drop rate; MAL's figure (larger sample) with AniList's as the
-             fallback - the two correlate at 0.98
-    polar_c  standard deviation of AniList's score distribution: how divided
-             opinion is, which the mean alone hides
-    """
-    drop = mal_drop if mal_drop is not None else al_drop
-    drop_c = (math.log10(drop + 0.01) + 1.27) / 0.4 if drop is not None else 0.0
-    polar_c = 0.0
-    if al_score_dist:
-        pts = [(int(k) / 10.0, int(v)) for k, v in al_score_dist.items()]
-        n = sum(v for _, v in pts)
-        if n >= 50:
-            m = sum(k * v for k, v in pts) / n
-            polar_c = (math.sqrt(sum(v * (k - m) ** 2 for k, v in pts) / n) - 1.78) / 0.3
-    return {"drop_c": drop_c, "polar_c": polar_c}
-
-
 @dataclass
 class Vocabulary:
     cats: list[str] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
-    # optional numeric columns after the fixed block (EXTRA_NUMERIC keys);
-    # empty for artefacts stored before they existed, which keeps them valid
-    extra: tuple[str, ...] = ()
 
     @property
     def names(self) -> list[str]:
         return (self.cats + self.tags +
                 ["mal_mean", "mal_log_pop", "mal_log_scorers", "al_score", "al_log_favs",
                  "aff_mal", "aff_anilist", "franchise_best", "franchise_known",
-                 "tag_cosine"] + list(self.extra))
+                 "tag_cosine"])
 
     @property
     def width(self) -> int:
-        return len(self.cats) + len(self.tags) + 10 + len(self.extra)
+        return len(self.cats) + len(self.tags) + 10
 
 
-# numeric row keys a vocabulary may carry as extra columns
-EXTRA_NUMERIC = ("drop_c", "polar_c", "staff_aff", "age_y")
-
-
-def extra_columns() -> tuple[str, ...]:
-    cfg = settings()
-    out = []
-    if cfg.content_audience:
-        out += ["drop_c", "polar_c"]
-    if cfg.content_staff_aff:
-        out.append("staff_aff")
-    if cfg.level_trend:
-        out.append("age_y")          # 0 for anything predicted, see hybrid.fit_user
-    return tuple(out)
-
-
-def _staff_tokens(r: dict) -> list[str]:
-    return sorted({f"{_STAFF_PREFIX[role]}:{name}"
-                   for role, name in zip(r.get("staff_roles") or [], r.get("staff_names") or [])
-                   if role in _STAFF_PREFIX and name})
-
-
-def _cat_tokens(r: dict) -> list[str]:
-    return cat_tokens(r, settings().content_staff)
-
-
-def cat_tokens(r: dict, staff: bool) -> list[str]:
+def cat_tokens(r: dict) -> list[str]:
     toks = [f"g:{g}" for g in (r.get("mal_genres") or [])]
     toks += [f"st:{s}" for s in (r.get("mal_studios") or [])]
     toks += [f"src:{r.get('source')}", f"mt:{r.get('media_type')}", f"rt:{r.get('rating')}"]
@@ -113,8 +53,6 @@ def cat_tokens(r: dict, staff: bool) -> list[str]:
                           else "27-60" if e <= 60 else "60+"))
     if r.get("season_year"):
         toks.append(f"dec:{int(r['season_year']) // 5 * 5}")
-    if staff:
-        toks += _staff_tokens(r)
     return toks
 
 
@@ -139,10 +77,7 @@ CATALOG_SQL = """
            coalesce(fa.best_delta, 0) AS franchise_best,
            coalesce(fa.has_history, false) AS franchise_known,
            coalesce(tg.tags, '{}'::text[])  AS tag_names,
-           coalesce(tg.ranks, '{}'::int[])  AS tag_ranks,
-           a.mal_drop_rate, a.al_drop_rate, a.al_score_dist,
-           coalesce(sf.roles, '{}'::text[]) AS staff_roles,
-           coalesce(sf.names, '{}'::text[]) AS staff_names
+           coalesce(tg.ranks, '{}'::int[])  AS tag_ranks
       FROM anime a
       LEFT JOIN franchise f ON f.mal_id = a.mal_id
       CROSS JOIN LATERAL (SELECT %(taste)s::vector AS v) tv
@@ -155,10 +90,6 @@ CATALOG_SQL = """
       LEFT JOIN (SELECT mal_id, array_agg(tag) AS tags, array_agg(rank) AS ranks
                    FROM anime_tag WHERE rank >= %(minrank)s GROUP BY mal_id) tg
              ON tg.mal_id = a.mal_id
-      LEFT JOIN (SELECT mal_id, array_agg(role ORDER BY role, staff_id) AS roles,
-                        array_agg(name ORDER BY role, staff_id) AS names
-                   FROM anime_staff WHERE role = ANY(%(roles)s) GROUP BY mal_id) sf
-             ON sf.mal_id = a.mal_id
      WHERE a.mal_id = ANY(%(ids)s)
 """
 
@@ -174,34 +105,27 @@ def load_rows(user_id: int, mal_ids: list[int], half_life: float | None = None) 
     hl = settings().recency_half_life_years if half_life is None else half_life
     taste = query("SELECT user_taste_vector(%s, %s::real) AS v", (user_id, hl))[0]["v"]
     rows = query(CATALOG_SQL, {"uid": user_id, "ids": mal_ids, "hl": hl,
-                               "taste": taste, "minrank": MIN_TAG_RANK,
-                               "roles": list(KEY_STAFF_ROLES)})
-    for r in rows:
-        r.update(audience_stats(r.pop("mal_drop_rate"), r.pop("al_drop_rate"),
-                                r.pop("al_score_dist")))
-        # staff affinity needs population deviations; the hybrid path
-        # (recsys.items.ItemStore) computes it, this legacy path does not
-        r["staff_aff"] = 0.0
+                               "taste": taste, "minrank": MIN_TAG_RANK})
     return {r["mal_id"]: r for r in rows}
 
 
 def build_vocabulary(rows: list[dict]) -> Vocabulary:
     """Fit only on the training rows, so a candidate cannot introduce a column
     the model was never trained on."""
-    cc = Counter(t for r in rows for t in _cat_tokens(r))
+    cc = Counter(t for r in rows for t in cat_tokens(r))
     tc = Counter(t for r in rows for t in (r.get("tag_names") or []))
     return Vocabulary(
         cats=sorted(t for t, n in cc.items() if n >= MIN_CAT_COUNT),
         tags=sorted(t for t, n in tc.items() if n >= MIN_CAT_COUNT),
-        extra=extra_columns(),
     )
 
 
 def vectorise(rows: list[dict], vocab: Vocabulary) -> np.ndarray:
-    """The affinity columns stay in the layout even when disabled, so a model
-    trained either way keeps a stable feature index and stored artefacts do
-    not silently misalign."""
-    use_aff = settings().use_affinity_features
+    """One row per title. The four affinity columns (aff_mal ... franchise_known)
+    are always 0: as features they did not survive the candidate set (affinity
+    averages 0.082 across the user's rated titles, 0.0014 across candidates;
+    without them 6 of 8 holdouts order better). They keep their place in the
+    layout so that stored models stay aligned."""
     ci = {t: i for i, t in enumerate(vocab.cats)}
     ti = {t: i for i, t in enumerate(vocab.tags)}
     off_tag = len(vocab.cats)
@@ -209,7 +133,7 @@ def vectorise(rows: list[dict], vocab: Vocabulary) -> np.ndarray:
     X = np.zeros((len(rows), vocab.width), dtype=np.float64)
 
     for i, r in enumerate(rows):
-        for t in _cat_tokens(r):
+        for t in cat_tokens(r):
             j = ci.get(t)
             if j is not None:
                 X[i, j] = 1.0
@@ -220,14 +144,7 @@ def vectorise(rows: list[dict], vocab: Vocabulary) -> np.ndarray:
             if j is not None:
                 X[i, off_tag + j] = rank / 100.0
         X[i, off_num:off_num + 5] = vectorise_numeric(r)
-        if use_aff:
-            X[i, off_num + 5] = r.get("aff_mal") or 0.0
-            X[i, off_num + 6] = r.get("aff_anilist") or 0.0
-            X[i, off_num + 7] = r.get("franchise_best") or 0.0
-            X[i, off_num + 8] = 1.0 if r.get("franchise_known") else 0.0
         X[i, off_num + 9] = r.get("tag_cosine") or 0.0
-        for k, key in enumerate(vocab.extra):
-            X[i, off_num + 10 + k] = r.get(key) or 0.0
     return X
 
 
@@ -236,14 +153,13 @@ def _or_zero(v: np.ndarray) -> np.ndarray:
     return np.where(v == 0, 0.0, v)
 
 
-def vectorise_store(store, ids: list[int], vocab: Vocabulary, tag_cosine: np.ndarray,
-                    staff_aff: np.ndarray | None = None) -> np.ndarray:
-    """vectorise(store.user_rows(ids, taste, staff_aff), vocab) without the
-    rows, for `ids` the store knows: the title side from the store's columns
-    (ItemStore.content), the user side - each id's tag cosine, its staff
-    affinity - given; the other user columns are 0 there. The same matrix
-    to the bit (tests/test_fast_features.py), without a dict per title."""
-    from .recsys.items import _USER_KEYS
+def vectorise_store(store, ids: list[int], vocab: Vocabulary,
+                    tag_cosine: np.ndarray) -> np.ndarray:
+    """vectorise(store.user_rows(ids, taste), vocab) without the rows, for
+    `ids` the store knows: the title side from the store's columns
+    (ItemStore.content), the user side - each id's tag cosine - given. The
+    same matrix to the bit (tests/test_fast_features.py), without a dict per
+    title."""
     n = len(ids)
     X = np.zeros((n, vocab.width), dtype=np.float64)
     if not n:
@@ -251,7 +167,7 @@ def vectorise_store(store, ids: list[int], vocab: Vocabulary, tag_cosine: np.nda
     pos = store.positions(ids)
     off_tag = len(vocab.cats)
     off_num = off_tag + len(vocab.tags)
-    for table, cols, off in ((store.tokens(settings().content_staff), vocab.cats, 0),
+    for table, cols, off in ((store.tokens(), vocab.cats, 0),
                              (store.tags(), vocab.tags, off_tag)):
         col = np.full(len(table.names), -1, dtype=np.intp)
         for j, t in enumerate(cols):
@@ -264,14 +180,6 @@ def vectorise_store(store, ids: list[int], vocab: Vocabulary, tag_cosine: np.nda
         X[row[keep], off + c[keep]] = 1.0 if val is None else val[keep]
     X[:, off_num:off_num + 5] = store.content().num[pos]
     X[:, off_num + 9] = _or_zero(tag_cosine)
-    for k, key in enumerate(vocab.extra):
-        if key == "tag_cosine":
-            X[:, off_num + 10 + k] = _or_zero(tag_cosine)
-        elif key == "staff_aff":
-            if staff_aff is not None:
-                X[:, off_num + 10 + k] = _or_zero(staff_aff)
-        elif key not in _USER_KEYS:
-            X[:, off_num + 10 + k] = store.extra_column(key)[pos]
     return X
 
 

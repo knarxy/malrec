@@ -11,9 +11,9 @@ name: malrec
 
 services:
   db:
-    # pinned to the digest in use (Postgres 17.11, pgvector 0.8.6): a pull
+    # pinned to the digest in use (Postgres 17.12, pgvector 0.8.7): a pull
     # never swaps the database engine under the data
-    image: docker.io/pgvector/pgvector:pg17@sha256:cf134a767f474095eeba57e0117be8e568e011a63f33fbf252f14c9b760f8e6f
+    image: docker.io/pgvector/pgvector:0.8.7-pg17@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
     container_name: malrec-db
     restart: unless-stopped
     environment:
@@ -90,10 +90,6 @@ services:
       APP_BASE_URL: ${APP_BASE_URL:-http://localhost:3000}
       SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
       MALREC_USER: ${MALREC_USER:-}
-      # the production model: population + personal blend (falls back to
-      # personal-only until `malrec population fit` has run)
-      MODEL_MODE: ${MODEL_MODE:-sized}
-      RELEVANCE_WEIGHT_PERSONAL: ${RELEVANCE_WEIGHT_PERSONAL:-0.5}
       ADMIN_USERS: ${ADMIN_USERS:-}
       AUTO_APPROVE_LIMIT: ${AUTO_APPROVE_LIMIT:-0}
       OPERATOR_CONTACT: ${OPERATOR_CONTACT:-}
@@ -106,88 +102,13 @@ services:
       ADMIN_EMAIL: ${ADMIN_EMAIL:-}
       NOTIFY_TIMEZONE: ${NOTIFY_TIMEZONE:-UTC}
       TOKEN_KEY: ${TOKEN_KEY:-}
-      SAFE_BETS_MEMORY_MIX: ${SAFE_BETS_MEMORY_MIX:-0.5}
-      SAFE_BETS_POPULARITY: ${SAFE_BETS_POPULARITY:-0.5}
-      SAFE_BETS_MEMORY_CAP: ${SAFE_BETS_MEMORY_CAP:-0.15}
-      SAFE_BETS_FLOOR: ${SAFE_BETS_FLOOR:--99}
-      # Safe Bets' learned order, this share of it (on dev; recsys/ltr.py,
-      # needs `malrec ranker train` for the active population model)
-      ORDER_RANKER_WEIGHT: ${ORDER_RANKER_WEIGHT:-0.5}
-      # all of it below 40 ratings: short lists find more with it (25 entries:
-      # recall@50 +.014, the three tabs together +.011); from 150 on the whole
-      # share only takes Discover's new titles (bench.py --asof 182, 2026-11-08)
-      ORDER_RANKER_SHORT: ${ORDER_RANKER_SHORT:-40}
-      # Safe Bets by "liked" (the owner, 2026-12-05; rank.liked_shift): the
-      # key's first 300 reordered halfway toward the prediction. Among what
-      # users rated or dropped later, liked ones further up (lauc +.020 /
-      # +.034 / +.025 at 150 / 400 / whole lists), like50 +.02 to +.035; its
-      # top 10 finds ~.01 fewer, which Discover then shows - the two tabs
-      # together unchanged. 1.0 or 0.7 lose Safe Bets' finding past the guard
-      # (bench.py --arm, results_liked_2026-12-05.txt)
-      SAFE_BETS_LIKED: ${SAFE_BETS_LIKED:-0.5}
-      SAFE_BETS_LIKED_POOL: ${SAFE_BETS_LIKED_POOL:-300}
-      # Safe Bets' learned order also sees the population model's parts apart
-      # (config.ranker_signal_features): the reference profile's recall@50
-      # .423 -> .484, the sampled users' +.010 at 150 entries (from Discover,
-      # the three tabs together unchanged) (bench.py --asof 182, sigsb_T,
-      # 2026-11-08); every tab's cost Hidden Gems' top 10
-      RANKER_SIGNAL_FEATURES: ${RANKER_SIGNAL_FEATURES:-safe_bets}
-      # Discover's and Hidden Gems' own learned orders (exp_blend.py,
-      # 2026-10-11); Discover's at 0.75 since its ranker learns on age-balanced
-      # labels (config.ranker_age_balance, 2026-10-25)
-      DISCOVER_RANKER_WEIGHT: ${DISCOVER_RANKER_WEIGHT:-0.75}
-      # Hidden Gems by the hand key alone again (2026-12-05): its learned
-      # order at 1 had been measured while the benchmark's item store read the
-      # live catalogue; re-measured without that, 0 finds more of the liked
-      # gems - recall@50 +.016/+.018/+.028 at 150/400 entries/whole lists,
-      # past Holm - and no other tab moves (bench.py --arm, lev2-gw0;
-      # experiments/results_liked_2026-12-05.txt)
-      GEMS_RANKER_WEIGHT: ${GEMS_RANKER_WEIGHT:-0}
-      # Discover's novelty in the rerank (rank.novelty; code default 1.0):
-      # Discover is judged by what it finds that you would hardly find
-      # yourself (popularity-weighted recall, ips50): 2.0 +.010/+.026/+.013/
-      # +.015 at 25/150/400 entries/whole lists, the older liked titles not
-      # worse (2026-12-05, final-new; 1.5 finds less, +.009 to +.021, but
-      # treats the reference profile better: its Discover recall +.033
-      # against +.002)
-      DISCOVER_NOVELTY_WEIGHT: ${DISCOVER_NOVELTY_WEIGHT:-2.0}
-      # one discovery tab: every 3rd slot of Discover from Hidden Gems' own
-      # list, which is then no tab of its own (at 400 entries Discover's
-      # recall@50 .051 -> .077; one order over both pools found hardly more
-      # than Discover alone; bench.py, 2026-11-08)
-      DISCOVER_GEMS_EVERY: ${DISCOVER_GEMS_EVERY:-3}
-      # Up Next in its learned order (recsys/next_order.py, trained by
-      # `malrec ranker train`; the fresh rule until it is): of the
-      # continuations users began next, its first 5 hold 65-66 % - 40 % in
-      # the order served before 2026-11-08, 53 % "fresh" - the liked ones
-      # +.05 to +.07 over "fresh", the reference profile as before (bench.py,
-      # unk_T). Side Stories: the prediction plus a point for a title that
-      # just began airing, fading over a year (un2_T)
-      NEXT_UP_ORDER: ${NEXT_UP_ORDER:-learned}
-      SIDE_STORIES_ORDER: ${SIDE_STORIES_ORDER:-fresh}
-      # the three tabs follow the user's own age mix (how old titles were when
-      # they watched them), ordered within blocks of 20 (exp_blend.py,
-      # 2026-10-13: against recency bias, recall@50 unchanged or better)
-      AGE_CALIBRATION: ${AGE_CALIBRATION:-1}
-      CALIBRATION_BLOCK: ${CALIBRATION_BLOCK:-20}
-      # blend handover, personal-share cap, and the list size the ranking dials
-      # follow (experiments/exp_handover.py, 2026-10-03)
-      BLEND_SIZE_N0: ${BLEND_SIZE_N0:-150}
-      BLEND_LAM_MAX: ${BLEND_LAM_MAX:-0.5}
-      RANKING_SHARE_N0: ${RANKING_SHARE_N0:-80}
-      # on each model's own spread (config.disagreement_scale, 2026-10-25)
-      DISAGREEMENT_PENALTY: ${DISAGREEMENT_PENALTY:-0.5}
-      UNFAMILIAR_GENRE_PENALTY: ${UNFAMILIAR_GENRE_PENALTY:-0.3}
-      LONG_SERIES_PENALTY: ${LONG_SERIES_PENALTY:-0.3}
-      ACCLAIM_PENALTY: ${ACCLAIM_PENALTY:-0.6}
-      ACCLAIM_EVIDENCE_E0: ${ACCLAIM_EVIDENCE_E0:-0.1}
-      CHOSEN_BLEND_MIN: ${CHOSEN_BLEND_MIN:-300}
+      # The model's and the ranking's settings are not set here: production
+      # runs on the defaults in src/malrec/config.py, where each one's
+      # measurements are noted. To try another value on this host, add it here.
       # in-app reactions count for `malrec learn-weights`, and the report's
-      # before/after compares, from this day on: the day after the learned
-      # orders and the rebuilt lists went live (2026-11-08). The 214 reactions
-      # before it gave no exchange rate - one account 83 of them, five with
-      # both kinds
-      LEARNING_SINCE: ${LEARNING_SINCE:-2026-11-09}
+      # before/after compares, from this day on: the day the lists last changed
+      # (2026-12-05: Safe Bets by "liked", Discover's novelty 2.0)
+      LEARNING_SINCE: ${LEARNING_SINCE:-2026-12-05}
       MALREC_MIGRATIONS: /app/db/migrations
       # BLAS threads per process (the worker and the lab set their own): unset,
       # numpy starts one per host core (8) inside the API's 2 CPUs, and a model
@@ -255,7 +176,7 @@ services:
     security_opt: [no-new-privileges:true]
 
   # Experiments and long-running ingest jobs, against the working tree:
-  #   docker compose run --rm lab python -u experiments/exp_arch.py
+  #   docker compose run --rm lab python -u -m experiments.bench --help
   #   docker compose run -d --name malrec-fetch lab malrec sync full --part mal
   # Runs at low CPU priority with capped BLAS threads, so it yields to
   # everything else on the host.

@@ -196,7 +196,7 @@ export interface Breakdown {
   ranking?: {
     relevance_z: number; relevance_bonus: number; novelty: number; novelty_bonus: number
     memory_bonus?: number; popularity_bonus?: number; risk_penalty?: number; passed_over?: number
-    known_already?: number; learned_bonus?: number; liked_bonus?: number
+    learned_bonus?: number; liked_bonus?: number
     predicted?: number; order_score?: number
     /** the risk penalty by reason (negative), when there is one */
     risk_parts?: Partial<Record<'long' | 'disagree' | 'unfamiliar' | 'acclaim', number>>

@@ -1,5 +1,5 @@
 # --- build ---------------------------------------------------------------
-FROM docker.io/library/node:22.23.3-alpine AS build
+FROM docker.io/library/node:22.24.0-alpine AS build
 WORKDIR /app
 COPY package.json package-lock.json* ./
 RUN npm ci --no-audit --no-fund
@@ -9,7 +9,7 @@ COPY public ./public
 RUN npm run build
 
 # --- serve ---------------------------------------------------------------
-FROM docker.io/library/nginx:1.27.5-alpine
+FROM docker.io/library/nginx:1.30.9-alpine
 COPY --from=build /app/dist /usr/share/nginx/html
 COPY nginx.conf /etc/nginx/conf.d/default.conf
 COPY security-headers.conf /etc/nginx/security-headers.conf

@@ -250,7 +250,7 @@ def active_queries(lists: dict[int, list[dict]], end=None
         if len(sc) < 5:
             return None
         um = fit_user(gm.pop, gm.stacker, store, sc, im, mode=blend_mode(len(sc)),
-                      blend_of="personal", **blend_opts(), listed=li)
+                      **blend_opts(), listed=li)
         return HybridScorer(um, cfg.model_mode, {}, {}, (1.0, 0.0),
                             {e.mal_id: e.score for e in sc}, {})
 

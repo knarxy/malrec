@@ -53,35 +53,31 @@ Along with the lists:
 
 ## 🧠 How it works, in 30 seconds
 
-1. **👥 The crowd.** A population model learned from thousands of public MAL
-   lists knows which shows people who share a taste rate highly.
-2. **🪞 You.** A personal model is fitted to *your* ratings: genres, themes,
-   studios, eras, how long a show runs.
-3. **⚖️ The blend.** With a short list, the crowd does most of the work. The
-   more you rate, the more your own model takes over.
-4. **🛡️ The sanity check.** Picks that rest on acclaim alone, with nothing on
-   your list backing them, are moved down. So are very long series and
-   genres you've never touched.
-5. **📈 The learned order.** For Safe Bets, Discover and Hidden Gems, a
-   ranker trained on what thousands of lists went on to rate highly - and
-   on what they watched and disliked - has half a say in the final order.
-6. **🗓️ Your mix of old and new.** Those three lists keep the balance of
-   new releases and older titles that your own list shows, so a
-   back-catalogue fan isn't handed only this year's shows.
-7. **🔄 Fresh, not obvious.** A pick you've scrolled past for days without
-   a reaction moves down so new ones get a turn. Sequels live in Next Up;
-   the discovery tabs show stories you haven't started.
+1. **👥 The crowd.** A model learned from thousands of public MAL lists knows
+   which shows people who share a taste rate highly.
+2. **🪞 You.** A second model is fitted to *your* ratings: genres, themes,
+   studios, eras, length. The more you rate, the more it has to say, up to
+   half.
+3. **🛡️ The sanity check.** Picks that rest on acclaim alone move down, and so
+   do very long series and genres you've never touched.
+4. **📈 The learned order.** For Safe Bets and Discover, a ranker trained on
+   what thousands of lists went on to watch and rate has a strong say in the
+   final order.
+5. **🗓️ Your mix.** The lists keep your own balance of genres, and of new
+   releases and older titles.
+6. **🔄 Fresh, not obvious.** In Discover, a pick you've scrolled past for days
+   moves down. Sequels live in Next Up.
 
-Every setting was measured on held-out users before it shipped. The full
-story, with the numbers, is in **[docs/MODEL.md](docs/MODEL.md)**.
+Ranking changes are measured on held-out users before they ship. The full
+story, with the numbers and what turned out wrong, is in **[docs/MODEL.md](docs/MODEL.md)**.
 
 ## 🚀 Try it
 
 👉 **<https://mal.dschw.ninja>**
 
-Sign in with your MyAnimeList account. New accounts **need to be approved
-first** ⏳, so you'll see a short waiting screen until that happens. Then your
-lists are built in under a minute.
+Sign in with your MyAnimeList account. New accounts are let in right away
+while there is room; after that they **need to be approved first** ⏳ and see a
+short waiting screen. Then your lists are built in under a minute.
 
 ## 🏠 Run your own instance
 
@@ -138,8 +134,8 @@ docker compose --profile lab run --rm lab malrec population fit
 docker compose --profile lab run --rm lab malrec ranker train
 ```
 
-The last step trains the learned orders (about half an hour per list); until
-it has run, and after a population refit until it runs again, the lists use
+The last step trains the learned orders (about a quarter of an hour on six
+cores); until it has run, and after a population refit until it runs again, the lists use
 their hand-built order. `malrec ranker check` tells you whether they are
 current.
 
@@ -194,11 +190,12 @@ and copy it to `/etc/cron.d/malrec`.
 
 ## 📚 Dig deeper
 
-- 📖 [docs/MODEL.md](docs/MODEL.md): the model, the ranking, every
-  evaluation, the configuration, how to run it day to day
-- 🔬 [docs/RESEARCH.md](docs/RESEARCH.md): the papers behind the choices
-- 🧪 [experiments/](experiments): the experiment code and the logs of every
-  measured change
+- 📖 [docs/MODEL.md](docs/MODEL.md): the model, the ranking, the evaluation,
+  how to run it day to day
+- 🔬 [docs/RESEARCH.md](docs/RESEARCH.md): the papers, and everything that was
+  tried
+- 🧪 [experiments/](experiments): the benchmark and the logs behind the
+  numbers
 
 Data comes from the [MyAnimeList API](https://myanimelist.net/apiconfig/references/api/v2)
 and [AniList](https://anilist.co). malrec is a fan project and is not
@@ -207,4 +204,4 @@ affiliated with either.
 ## 💙 Credits
 
 Vibe-coded with love by [dennis_jar](https://github.com/knarxy) and Claude
-Opus 5.5. Released under the [MIT license](LICENSE).
+Opus. Released under the [MIT license](LICENSE).

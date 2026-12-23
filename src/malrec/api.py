@@ -11,7 +11,6 @@ away.
 """
 from __future__ import annotations
 
-import datetime as dt
 import json
 import logging
 from typing import Any
@@ -185,14 +184,8 @@ def explain(mal_id: int, v: Approved, user: str | None = None, surface: str = "d
         bonus, pop_b = float(cand["bonus"] or 0.0), float(cand["pop_bonus"] or 0.0)
         risk = float(cand["risk"] or 0.0)
         learned, liked = float(cand["learned"] or 0.0), float(cand["liked"] or 0.0)
-        from .surfaces import PASSED_TABS, known_already, passed_over
+        from .surfaces import PASSED_TABS, passed_over
         passed = passed_over(uid).get(mal_id, 0.0) if surface in PASSED_TABS else 0.0
-        known = 0.0
-        if surface == "safe_bets" and settings().known_penalty > 0:
-            a = one("SELECT mal_popularity, season_year FROM anime WHERE mal_id=%s", (mal_id,))
-            known = known_already([(mal_id, a["mal_popularity"], a["season_year"])] if a else [],
-                                  float(cand["personal_share"]),
-                                  dt.datetime.now(dt.UTC).year).get(mal_id, 0.0)
         # The list is sorted by this order score, not by the predicted score
         # alone; every term that went into it is reported, so the placement of
         # two neighbours can always be read off the panel.
@@ -210,10 +203,9 @@ def explain(mal_id: int, v: Approved, user: str | None = None, surface: str = "d
                           "risk_penalty": round(-risk, 3),
                           "popularity_bonus": round(pop_b, 3),
                           "passed_over": round(passed, 3),
-                          "known_already": round(known, 3),
                           "predicted": round(float(cand["predicted"]), 2),
                           "order_score": round(float(cand["predicted"]) + rel + bonus + nov
-                                               + passed + known, 2)}
+                                               + passed, 2)}
         out["ranking"] = ranking
         if risk > 0.005 and isinstance(model, HybridScorer):
             # the stored penalty, split by reason in the proportions the

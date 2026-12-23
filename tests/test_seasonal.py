@@ -54,6 +54,8 @@ def test_the_picks_are_main_works_in_the_catalogue():
                      "WHERE mal_id = ANY(%(ids)s::int[])", {"ids": list(seasonal.WINTER_PICKS)})
     except Exception as e:  # noqa: BLE001
         pytest.skip(f"database not reachable: {e}")
+    if not rows:
+        pytest.skip("no catalogue ingested yet")
     found = {r["mal_id"]: r["f"] for r in rows}
     assert set(found) == set(seasonal.WINTER_PICKS)
     assert set(found.values()) == {"main"}

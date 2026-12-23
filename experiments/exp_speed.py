@@ -90,7 +90,6 @@ def inputs(path: str | None) -> tuple:
     store = ItemStore(rows={m: dict(r) for m, r in FROZEN["rows"].items()},
                       vec_ids=FROZEN["vec_ids"], vecs=FROZEN["vecs"],
                       vec_index=FROZEN["vec_index"])
-    store._index_staff()
     return store, FROZEN["derived"], FROZEN["started"]
 
 

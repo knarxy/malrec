@@ -47,18 +47,6 @@ class TasteModel:
             return np.zeros(0)
         return self.estimator.predict(vectorise(rows, self.vocab))
 
-    def predict_score(self, rows: list[dict]) -> np.ndarray:
-        """Calibrated 1-10 estimate, for showing to a person.
-
-        Ridge shrinks predictions toward the training mean, so the raw output
-        is both biased and far too narrow: on this data it predicted a spread
-        of 0.50 where the real spread was 1.27, and sat +0.64 high. A linear
-        map fitted on the temporal holdout takes RMSE from 1.18 to 0.92, which
-        is better than quoting the community score. Being monotonic it leaves
-        the ranking untouched.
-        """
-        return self.calibrate(self.predict(rows))
-
     def calibrate(self, raw: np.ndarray) -> np.ndarray:
         a, b = self.calibration
         return np.clip(a * np.asarray(raw, dtype=float) + b, 1.0, 10.0)
@@ -166,9 +154,9 @@ def _hybrid_available() -> bool:
 
 
 def _build_scorer(user_id: int, params: dict, metrics: dict, calibration):
-    half_life = (params or {}).get("half_life")
     """Fit the user's hybrid model on their current list (well under a
     second) and wrap it so the ranking code can use it like a TasteModel."""
+    half_life = (params or {}).get("half_life")
     from .db import query
     from .recsys.scorer import HybridScorer
     from .recsys.service import fit_for_user

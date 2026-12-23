@@ -8,7 +8,7 @@ import math
 import numpy as np
 import pytest
 
-from malrec.features import Vocabulary, _or_zero, vectorise, vectorise_store
+from malrec.features import _or_zero, vectorise, vectorise_store
 from malrec.recsys import hybrid
 from malrec.recsys.items import ItemStore
 from malrec.recsys.scorer import DEMOGRAPHICS, is_long_series
@@ -47,42 +47,27 @@ def _store() -> ItemStore:
             "al_average_score": None if m % 9 == 0 else int(rng.integers(40, 90)),
             "al_favourites": int(rng.integers(0, 5000)),
             "tag_names": tags, "tag_ranks": ranks,
-            "staff_ids": [m % 5, 10 + m % 3], "staff_roles": ["Director", "Script"],
-            "staff_names": [f"d{m % 5}", f"w{m % 3}"],
-            "drop_c": 0.0 if m % 3 == 0 else float(rng.normal()),
-            "polar_c": float(rng.normal()), "format_class": "main",
+            "format_class": "main",
         }
     vec_ids = [m for m in rows if m % 4]
     vecs = rng.normal(size=(len(vec_ids), 8)).astype(np.float32)
     vecs /= np.linalg.norm(vecs, axis=1, keepdims=True)
     store = ItemStore(rows=rows, vec_ids=np.array(vec_ids), vecs=vecs,
                       vec_index={m: i for i, m in enumerate(vec_ids)})
-    store._index_staff()
     return store
 
 
-@pytest.mark.parametrize("content_staff", [False, True])
-@pytest.mark.parametrize("use_aff", [False, True])
-def test_vectorise_store_is_the_row_path(monkeypatch, content_staff, use_aff):
-    from malrec.config import settings
+def test_vectorise_store_is_the_row_path():
     from malrec.features import build_vocabulary
-    cfg = settings()
-    monkeypatch.setattr(cfg, "content_staff", content_staff)
-    monkeypatch.setattr(cfg, "use_affinity_features", use_aff)
     store = _store()
     taste = np.random.default_rng(3).normal(size=8)
     train = store.user_rows(list(range(1, 31)), taste)
     vocab = build_vocabulary(train)
-    vocab = Vocabulary(vocab.cats, vocab.tags,
-                       ("drop_c", "polar_c", "staff_aff", "age_y", "aff_mal", "tag_cosine"))
     items = [5, 999, *range(1, 61), 3, 1234]           # unknown ids and a repeat
-    staff = np.random.default_rng(5).normal(size=len(items))
-    staff[7] = -0.0
-    rows = store.user_rows(items, taste, staff_aff=staff)
+    rows = store.user_rows(items, taste)
     ids = [m for m in items if m in store.rows]
     cos = np.array([r["tag_cosine"] for r in rows])
-    st = np.array([float(staff[k]) for k, m in enumerate(items) if m in store.rows])
-    assert same(vectorise_store(store, ids, vocab, cos, st), vectorise(rows, vocab))
+    assert same(vectorise_store(store, ids, vocab, cos), vectorise(rows, vocab))
 
 
 def test_or_zero_is_python_or():
@@ -94,8 +79,7 @@ def test_stack_matrix_is_the_row_path():
     store = _store()
     items = [999, *range(1, 61), 7]
     rng = np.random.default_rng(1)
-    sig = {k: rng.normal(size=len(items)) for k in ("bias", "knn", "mf", "support", "known",
-                                                   "staff", "tag_cos")}
+    sig = {k: rng.normal(size=len(items)) for k in ("bias", "knn", "mf", "support", "known")}
 
     def val(m, key, default):
         return (store.rows.get(m) or {}).get(key) or default
@@ -104,10 +88,8 @@ def test_stack_matrix_is_the_row_path():
          np.array([val(m, "mal_mean", 7.5) - 7.5 for m in items]),
          np.array([(val(m, "al_average_score", 75) - 75) / 10 for m in items]),
          np.array([math.log10(max(val(m, "mal_popularity", 5000), 1)) - 3 for m in items]),
-         sig["knn"] * sig["support"],
-         np.array([val(m, "drop_c", 0.0) for m in items], dtype=float),
-         np.array([val(m, "polar_c", 0.0) for m in items], dtype=float), sig["staff"]])
-    new = hybrid.stack_matrix(sig, items, store, ("drop", "polar", "staff"))
+         sig["knn"] * sig["support"]])
+    new = hybrid.stack_matrix(sig, items, store)
     assert same(new, old)
 
 
@@ -185,7 +167,7 @@ def test_user_models_predict_as_the_row_path(live):
         if len(sc) < 20:
             continue
         um = fit_user(gm.pop, gm.stacker, store, sc, [], mode=blend_mode(len(sc)),
-                      blend_of="personal", **blend_opts())
+                      **blend_opts())
         assert same(um.predict(pool), _slow_predict(um, pool))
         if um.inner is not None and um.inner.vocab is not None:
             st, pe = um.predict_parts(pool)
@@ -246,6 +228,6 @@ def test_age_bucket_is_searchsorted():
 
 
 def test_label_clip_is_np_clip():
-    from malrec.recsys.ltr import IPS_MAX_LABEL, _clip_label
-    for x in (-5, 0, 1, 2, IPS_MAX_LABEL - 1, IPS_MAX_LABEL, IPS_MAX_LABEL + 7):
-        assert _clip_label(x) == int(np.clip(x, 1, IPS_MAX_LABEL))
+    from malrec.recsys.ltr import MAX_LABEL, _clip_label
+    for x in (-5, 0, 1, 2, MAX_LABEL - 1, MAX_LABEL, MAX_LABEL + 7):
+        assert _clip_label(x) == int(np.clip(x, 1, MAX_LABEL))

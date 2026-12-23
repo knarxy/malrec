@@ -277,7 +277,7 @@ def dump_train(s, max_users: int, sets: set[str], stats) -> None:
             if len(sc) < 5:
                 continue
             um = fit_user(s.pop, s.stacker, store, sc, im, mode=blend_mode(len(sc)),
-                          blend_of="personal", **blend_opts(), listed=li)
+                          **blend_opts(), listed=li)
             scorer = HybridScorer(um, cfg.model_mode, {}, {}, (1.0, 0.0),
                                   {e.mal_id: e.score for e in sc}, {})
             fam = {g for e in seen for g in ((store.rows.get(e["mal_id"]) or {})

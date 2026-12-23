@@ -173,7 +173,7 @@ def test_a_card_passed_over_for_days_moves_down(uid):
     import math
 
     from malrec.config import settings
-    from malrec.surfaces import PASSED_GRACE, PASSED_SCALE, _adjusted, passed_over
+    from malrec.surfaces import PASSED_GRACE, PASSED_SCALE, PASSED_TABS, passed_over
 
     def seen(mal_id, surface, days):
         for d in range(days):
@@ -187,8 +187,7 @@ def test_a_card_passed_over_for_days_moves_down(uid):
     pen = settings().passed_over_penalty
     assert 3002 not in got and 3003 not in got
     assert got[3001] == pytest.approx(-pen * (1 - math.exp(-6 / PASSED_SCALE)))
-    assert _adjusted("discover", uid, [], 1.0) == got
-    assert 3001 not in _adjusted("safe_bets", uid, [], 1.0)
+    assert "discover" in PASSED_TABS and "safe_bets" not in PASSED_TABS
 
 
 def test_the_report_compares_each_tab_around_the_last_change(monkeypatch):

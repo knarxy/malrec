@@ -149,10 +149,10 @@ from malrec.eval import spearman
 from malrec.recsys import backlog, ltr, next_order, parallel, popularity
 from malrec.recsys import pool as discovery_pool
 from malrec.recsys.cf import CFParams, PopulationModel
-from malrec.recsys.hybrid import fit_stacker, fit_user, split_user
+from malrec.recsys.hybrid import fit_stacker, fit_user, split_user, unit_hash
 from malrec.recsys.scorer import HybridScorer
 from malrec.recsys.service import blend_mode, blend_opts
-from malrec.surfaces import AGED, SPECS, known_already
+from malrec.surfaces import AGED, SPECS
 
 HERE = Path(__file__).resolve().parent / "bench"
 DATA = HERE / "data"
@@ -192,6 +192,13 @@ ALPHA = 0.05
 # new ones - and still counted, with the popularity they reached later).
 AIRED_ONLY = True
 ASOF_DAYS: int | None = None        # --asof (0 / None: each user's own split)
+# --unread: only held-out users the baseline has not evaluated. Every run reads
+# the same first 300 a group, so a setting chosen on them may fit them; its
+# numbers compare with its own arms, not with the baseline's.
+UNREAD = False
+# --part K/N: only these held-out users, a fixed split by their id. The best of
+# many arms on one draw is partly luck: choose on 1/2, confirm on 2/2.
+PART: tuple[int, int] | None = None
 # At one cutoff, what users went on to watch leaves out what they logged in
 # bulk (recsys/backlog.py: undated, on a day with this many of their entries):
 # seen long ago, logged later, so no find. 0: everything rated after it counts.
@@ -371,6 +378,7 @@ def popularity_columns(store, day: dt.date) -> None:
     GEM_RANKS.update(popularity.grown_ranks(
         ((r["mal_id"], r["mal_num_list_users"], r["start_date"]) for r in rows), day))
     GEM_BARS[:] = popularity.bars(r["mal_num_list_users"] for r in rows)
+    GEM.clear()
 
 
 AS_OF_PRIOR = 5.0     # pseudo-entries at the sample's overall share
@@ -404,6 +412,7 @@ def as_of_popularity(store, entries, t: dt.datetime) -> None:
     GEM_RANKS.clear()
     GEM_RANKS.update(popularity.grown_ranks(rows, t.date()))
     GEM_BARS[:] = popularity.bars(r[1] for r in rows)
+    GEM.clear()
 
 
 def retellings() -> list[tuple[int, int]]:
@@ -416,8 +425,14 @@ def retellings() -> list[tuple[int, int]]:
         " AND a.media_type IN ('movie', 'special', 'tv_special', 'ova')")]
 
 
+GEM: dict[int, bool] = {}          # gem()'s answers; emptied when members or bars change
+
+
 def gem(row) -> bool:
-    return popularity.is_gem(row, CFG.gems_popularity, (GEM_BARS[0], GEM_BARS[1]), SNAP_DAY)
+    m = row["mal_id"]
+    if m not in GEM:
+        GEM[m] = popularity.is_gem(row, CFG.gems_popularity, (GEM_BARS[0], GEM_BARS[1]), SNAP_DAY)
+    return GEM[m]
 
 
 def groupings(store) -> str:
@@ -441,7 +456,7 @@ def code_hash() -> str:
     for p in POP_CODE:
         h.update((SRC / p).read_bytes())
     # the stacker's training lists are series-weighted
-    h.update(f"{GROUPS}:{CFG.series_weight_power}".encode())
+    h.update(f"{GROUPS}".encode())
     h.update(repr(vars(CFParams())).encode())
     h.update(str(CFG.relevance_ease).encode())
     snap = DATA / "entries.npz"         # a new snapshot is new data: refit
@@ -516,7 +531,6 @@ def ranker_path(pool, surface: str):
                 else f"n{len(pool)}".encode())
     h = hashlib.sha256((SRC / "recsys/ltr.py").read_bytes() + (SRC / "rank.py").read_bytes()
                        + (SRC / "recsys/pool.py").read_bytes()
-                       + str(CFG.ranker_train_as_served).encode()
                        + ltr.fingerprint().encode() + surface.encode()
                        + ",".join(ltr.feature_names(surface)).encode() + pool_key
                        + (f"asof{ASOF.date()}".encode() if ASOF is not None else b"")
@@ -524,14 +538,20 @@ def ranker_path(pool, surface: str):
     return DATA / f"ltr-{code_hash()}-{h}.pkl"
 
 
-def order_rankers(entries, store, pop, stacker, B, tabs: dict, relations=None
+def tab_pools(store, pool_all, gems_all) -> dict[str, tuple[list[int], list[int] | None]]:
+    """Each tab with a learned order switched on -> the pool it learns on,
+    and for Discover Safe Bets'."""
+    pools = {"safe_bets": (pool_all, None), "discover": (pool_all, pool_all),
+             "hidden_gems": ([m for m in gems_all if gem(store.rows[m])], None)}
+    return {tab: pools[tab] for tab, setting in ltr.SURFACES.items() if getattr(CFG, setting) > 0}
+
+
+def order_rankers(entries, store, pop, stacker, B, tabs: dict
                   ) -> tuple[dict[str, ltr.OrderRanker], dict[str, str]]:
     """The tabs' learned orders (tab -> its pool and, for Discover, Safe
     Bets') for the benchmark's population model, on its stacker users - as
     `malrec ranker train` does for the live one; cached (ranker_path), the
-    newest 15 kept. The missing ones learn in one pass (ltr.train_tabs); as
-    served (`relations`) one at a time, as Discover's queries then read Safe
-    Bets' ranker."""
+    newest 60 kept. The missing ones learn in one pass (ltr.train_tabs)."""
     out, how, todo = {}, {}, {}
     for tab, (pool, taken) in tabs.items():
         path = ranker_path(pool, tab)
@@ -545,22 +565,13 @@ def order_rankers(entries, store, pop, stacker, B, tabs: dict, relations=None
     # ranker_train_window_days: every training query at one moment, before the cutoff
     windows = ltr.train_windows(ASOF or dt.datetime.fromtimestamp(float(entries.at.max()) + 1,
                                                                   dt.UTC))
-    if relations is None:
-        trained = (ltr.train_tabs(pop, stacker, store, todo, lists, started=started,
-                                  activity=ACTIVITY, windows=windows) if todo else {})
-    else:
-        trained = {}
-        for tab, (pool, taken) in todo.items():
-            trained[tab] = ltr.train(pop, stacker, store, pool, lists, surface=tab,
-                                     taken_pool=taken, relations=relations,
-                                     taken_ranker=(out | trained).get("safe_bets")
-                                     if tab == "discover" else None, started=started,
-                                     activity=ACTIVITY, windows=windows)
+    trained = (ltr.train_tabs(pop, stacker, store, todo, lists, started=started,
+                              activity=ACTIVITY, windows=windows) if todo else {})
     for tab, r in trained.items():
         ranker_path(tabs[tab][0], tab).write_bytes(r.dumps())
         out[tab], how[tab] = r, "trained"
         TRAINED.append(tab)
-    for old in sorted(DATA.glob("ltr-*.pkl"), key=lambda f: f.stat().st_mtime)[:-15]:
+    for old in sorted(DATA.glob("ltr-*.pkl"), key=lambda f: f.stat().st_mtime)[:-60]:
         old.unlink()
     return out, how
 
@@ -579,7 +590,7 @@ def make_scorer(pop, stacker, store, sc, im, li, calibration, scorer_cls=HybridS
     to share it between variants."""
     if um is None:
         um = fit_user(pop, stacker, store, sc, im, mode=blend_mode(len(sc)),
-                      blend_of="personal", **blend_opts(), listed=li)
+                      **blend_opts(), listed=li)
     scorer = scorer_cls(um, CFG.model_mode, {}, {}, calibration,
                         {e.mal_id: e.score for e in sc}, {})
     for k, v in attrs.items():
@@ -626,16 +637,8 @@ def ranked(scorer, rows, li, familiar, store, surface: str = "safe_bets",
                                      **rank.liked_key(surface))
     finally:
         rank.familiar_genres = real
-    floor = CFG.safe_bets_floor
-    if surface == "safe_bets" and floor > -10:
-        mean_shown = float(scorer.calibrate(np.array([scorer.baseline]))[0])
-        pool = [c for c in pool if c.predicted >= mean_shown + floor]
-    # Safe Bets' "known already" term (config.known_penalty), as surfaces applies it
-    known = (known_already(((c.mal_id, c.row.get("mal_popularity"), c.row.get("season_year"))
-                            for c in pool), pool[0].personal_share, ref_year)
-             if surface == "safe_bets" and pool and ref_year is not None else None)
     top = rank.rerank(pool, spec.novelty, spec.diversity_weight, LIMIT,
-                      considered=[], profile=profile_of(li, store), ages=ages, adjust=known)
+                      considered=[], profile=profile_of(li, store), ages=ages)
     return pool, top
 
 
@@ -1111,13 +1114,8 @@ def setup(t0: float | None = None) -> SimpleNamespace:
     PROP = (np.bincount(ma.astype(np.int64)) + 1.0) / (len(A) + 2.0)
     ACTIVITY = activity_of(past, A)
     RANKERS.clear()
-    pools = {"safe_bets": (pool_all, None), "discover": (pool_all, pool_all),
-             "hidden_gems": ([m for m in gems_all if gem(store.rows[m])], None)}
-    # as served (config.ranker_train_as_served): on the production pool,
-    # Discover's queries without Safe Bets' learned list
-    on = {tab: pools[tab] for tab, setting in ltr.SURFACES.items() if getattr(CFG, setting) > 0}
-    found, hows = order_rankers(past, store, pop, stacker, B, on,
-                                rel if CFG.ranker_train_as_served else None)
+    on = tab_pools(store, pool_all, gems_all)
+    found, hows = order_rankers(past, store, pop, stacker, B, on)
     RANKERS.update(found)
     for tab in on:
         how += f", {tab} order {hows[tab]} (weight {getattr(CFG, ltr.SURFACES[tab]):g})"
@@ -1132,14 +1130,31 @@ def setup(t0: float | None = None) -> SimpleNamespace:
 # Several serving settings in one run (--arm NAME:key=value,...): each user's
 # models are fitted once and every arm builds the tabs from them, so an arm
 # costs its tab builds, not the fits (2026-12-05: seven runs of an hour each
-# fitted the same models seven times). Only settings read while the tabs are
-# built: one the learned orders were trained under (ltr.FINGERPRINT_SETTINGS)
-# or one setup() reads needs a run of its own. The first arm, "base", is the
+# fitted the same models seven times). Three kinds of settings:
+#   ARM_SETTINGS  read while the tabs are built
+#   ARM_KEY       in the order key, so the learned orders were trained on it
+#   ARM_FIT       in the user's own model: the arm fits it again (Up Next and
+#                 Side Stories stay the base arm's)
+# and, with --retrain, ARM_TRAIN, how the learned orders are trained. Without
+# --retrain an ARM_KEY or ARM_FIT arm is read with the base arm's learned
+# orders: enough to sort out what does nothing, not to adopt a value. The first arm, "base", is the
 # run as configured - the numbers a run without arms gives, to the bit.
 ARM_SETTINGS = ("safe_bets_liked", "safe_bets_liked_pool", "order_ranker_weight",
                 "order_ranker_short", "discover_ranker_weight", "gems_ranker_weight",
                 "discover_novelty_weight", "gems_novelty_weight", "safe_bets_memory_mix",
-                "safe_bets_memory_cap")
+                "safe_bets_memory_cap", "genre_calibration", "age_calibration",
+                "calibration_block", "age_fresh_weight", "discover_gems_every")
+ARM_KEY = ("ranking_share_n0", "disagreement_penalty", "unfamiliar_genre_penalty",
+           "long_series_penalty", "acclaim_penalty", "acclaim_evidence_e0",
+           "safe_bets_popularity", "safe_bets_key_risk", "relevance_weight",
+           "relevance_weight_personal")
+ARM_FIT = ("recency_half_life_years", "recency_floor", "implicit_weight", "chosen_blend_min",
+           "blend_size_n0", "blend_lam_max", "blend_lam_min")
+ARM_TRAIN = ("ranker_age_balance", "ranker_dislike_gain", "ranker_signal_features",
+             "ranker_aired_only", "ranker_time_features", "ranker_train_window_days",
+             "ranker_train_windows", "ranker_skip_backlog", "ranker_unscored_drops")
+RETRAIN = False                                         # --retrain
+ARM_RANKERS: dict[str, dict[str, ltr.OrderRanker]] = {}  # arm -> its own learned orders
 ARMS: list[tuple[str, dict]] = [("base", {})]
 
 
@@ -1151,9 +1166,14 @@ def parse_arm(spec: str) -> tuple[str, dict]:
     for kv in body.split(","):
         k, _, v = kv.partition("=")
         k = k.strip().lower()
-        if k not in ARM_SETTINGS:
-            raise SystemExit(f"--arm {name}: {k!r} is none of {', '.join(ARM_SETTINGS)}")
-        over[k] = type(getattr(CFG, k))(v.strip())
+        known = ARM_SETTINGS + ARM_KEY + ARM_FIT + ARM_TRAIN
+        if k not in known:
+            raise SystemExit(f"--arm {name}: {k!r} is none of {', '.join(known)}")
+        if k in ARM_TRAIN and not RETRAIN:
+            raise SystemExit(f"--arm {name}: {k} is how the learned orders are trained:"
+                             " --retrain")
+        kind = type(getattr(CFG, k))
+        over[k] = v.strip().lower() in ("1", "true") if kind is bool else kind(v.strip())
     return name, over
 
 
@@ -1166,19 +1186,22 @@ def check_arms() -> None:
             raise SystemExit(f"arm {name}: safe_bets_memory_mix > 0 needs the long-memory"
                              " model, which a run with it 0 does not fit")
         for tab, setting in ltr.SURFACES.items():
-            if over.get(setting, 0) > 0 and tab not in RANKERS:
+            if over.get(setting, 0) > 0 and tab not in ARM_RANKERS.get(name, RANKERS):
                 raise SystemExit(f"arm {name}: {setting} > 0 needs {tab}'s learned order,"
                                  f" which a run with {setting} = 0 does not load")
 
 
 @contextlib.contextmanager
-def arm_settings(over: dict):
-    """The arm's settings while it builds the tabs, the configured ones
-    after. A learned order whose weight the arm sets to 0 is left out, as
-    setup() leaves it out, not merely weighted 0."""
+def arm_settings(over: dict, name: str = ""):
+    """The arm's settings (and its own learned orders, ARM_RANKERS) while it
+    builds the tabs, the configured ones after. A learned order whose weight
+    the arm sets to 0 is left out, as setup() leaves it out, not merely
+    weighted 0."""
     old = {k: getattr(CFG, k) for k in over}
-    hidden = {tab: RANKERS.pop(tab) for tab, setting in ltr.SURFACES.items()
-              if over.get(setting) == 0 and tab in RANKERS}
+    loaded = dict(RANKERS)
+    RANKERS.clear()
+    RANKERS.update({tab: r for tab, r in ARM_RANKERS.get(name, loaded).items()
+                    if over.get(ltr.SURFACES[tab]) != 0})
     try:
         for k, v in over.items():
             setattr(CFG, k, v)
@@ -1186,7 +1209,40 @@ def arm_settings(over: dict):
     finally:
         for k, v in old.items():
             setattr(CFG, k, v)
-        RANKERS.update(hidden)
+        RANKERS.clear()
+        RANKERS.update(loaded)
+
+
+def train_arms(s: SimpleNamespace, t0: float) -> None:
+    """--retrain: the learned orders of every arm whose settings the base
+    arm's were not trained under (ARM_RANKERS; cached like those). The trees
+    move with the smallest change in their data, so take one arm that changes
+    next to nothing (long_series_penalty=0.3001): what it differs by is what
+    training alone is worth."""
+    ARM_RANKERS.clear()
+    plain = ltr.fingerprint()
+    for name, over in ARMS:
+        with arm_settings(over):
+            if ltr.fingerprint() == plain:
+                continue
+            ARM_RANKERS[name], how = order_rankers(s.past, s.store, s.pop, s.stacker, s.B,
+                                                   tab_pools(s.store, s.pool_all, s.gems_all))
+        print(f"  arm {name}: {how} [{time.time() - t0:.0f}s]", flush=True)
+        restart_if_trained()
+
+
+def restart_if_trained() -> None:
+    """The same run from a fresh process once this one has trained: what it
+    trained is cached now. LightGBM trained with an OpenMP team, and a worker
+    forked from this process hangs in its first OpenMP region (2026-12-05: in
+    Booster.model_from_string, the run idle until stopped); and what one
+    training leaves behind adds up (2026-12-22: the third in a row ran into
+    2.6 GB). At most once per arm and once for the base's."""
+    n = int(os.environ.get("BENCH_RESTARTED") or 0)
+    if TRAINED and n <= len(ARMS):
+        print(f"  trained {', '.join(TRAINED)}: the run starts afresh", flush=True)
+        os.environ["BENCH_RESTARTED"] = str(n + 1)
+        os.execv(sys.executable, [sys.executable, "-u", "-m", "experiments.bench", *sys.argv[1:]])
 
 
 def _evaluate(evaluate, args):
@@ -1198,18 +1254,23 @@ def run(max_eval: int) -> dict[str, dict]:
     """{arm: its results} (ARMS; only "base" without --arm)."""
     t0 = time.time()
     s = setup(t0)
-    if TRAINED and not os.environ.get("BENCH_RESTARTED"):
-        # LightGBM trained here with an OpenMP team; a worker forked from this
-        # process hangs in its first OpenMP region (2026-12-05: in
-        # Booster.model_from_string, the run idle until stopped). Everything
-        # is cached now: the same run from a fresh process, which loads it
-        print(f"  trained {', '.join(TRAINED)}: the run starts afresh", flush=True)
-        os.environ["BENCH_RESTARTED"] = "1"
-        os.execv(sys.executable, [sys.executable, "-u", "-m", "experiments.bench", *sys.argv[1:]])
+    restart_if_trained()
+    if RETRAIN:
+        train_arms(s, t0)
     check_arms()
     (entries, static, store, _derived, _past, _users, _A, _B, C, pop, stacker, _how, pool_all,
      gems_all, rel, sequels, retells, reach, _main, un_pairs, ss_pairs, follows, cont_chain,
      deltas) = (getattr(s, k) for k in SETUP)
+    if UNREAD:
+        read = {int(u) for g, v in json.loads(BASELINE.read_text())["groups"].items()
+                if g != "reference" for u in v["users"]}
+        held, C = len(C), [u for u in C if int(u) not in read]
+        print(f"held-out users: {held}, read by the baseline {len(read)}, unread {len(C)}",
+              flush=True)
+    if PART:
+        k, n = PART
+        held, C = len(C), [u for u in C if int(unit_hash("part", int(u)) * n) == k - 1]
+        print(f"part {k} of {n}: {len(C)} of {held} held-out users", flush=True)
     out = {"snapshot": static["created"], "pop": code_hash(), "groups": {},
            "objective": OBJECTIVE,
            "aired_only": AIRED_ONLY, "asof": ASOF.date().isoformat() if ASOF else None,
@@ -1219,12 +1280,11 @@ def run(max_eval: int) -> dict[str, dict]:
            "rankers": {"fingerprint": ltr.fingerprint(),
                        "signal_tabs": sorted(ltr.signal_tabs())},
            "settings": {k: getattr(CFG, k) for k in (
-               "safe_bets_memory_mix", "safe_bets_key_risk", "order_ranker_ips",
-               "order_ranker_short",
+               "safe_bets_memory_mix", "safe_bets_key_risk", "order_ranker_short",
                "discover_ranker_weight", "gems_ranker_weight", "age_calibration",
-               "calibration_block", "series_weight_power", "gems_popularity",
-               "gems_skip_safe_bets", "discover_gems_every", "discover_novelty_weight",
-               "next_up_order", "side_stories_order", "known_penalty",
+               "calibration_block", "gems_popularity",
+               "discover_gems_every", "discover_novelty_weight",
+               "next_up_order", "side_stories_order",
                "safe_bets_liked", "safe_bets_liked_pool")},
            "groupings": GROUPS}
     outs = {}
@@ -1247,15 +1307,20 @@ def run(max_eval: int) -> dict[str, dict]:
         what they put on Plan to Watch after it): {arm: (its metrics, its Safe
         Bets top 20)} from one fit of the user's models (ARMS); None for a
         user with too few ratings."""
-        sc, im, li = examples(hist, cutoff)
-        if len(sc) < 5:
+        def fitted():
+            sc, im, li = examples(hist, cutoff)
+            if len(sc) < 5:
+                return None
+            scorer, long_model = make_scorer(pop, stacker, store, sc, im, li, cal), None
+            if CFG.safe_bets_memory_mix > 0:       # as surfaces.long_memory_model
+                sc2, im2, li2 = ltr.history_examples(hist, cutoff, float("inf"))
+                long_model = make_scorer(pop, stacker, store, sc2, im2, li2, cal)
+            return scorer, long_model, li
+
+        if (own := fitted()) is None:
             return None
+        scorer = own[0]
         fam = genres(e["mal_id"] for e in hist)
-        scorer = make_scorer(pop, stacker, store, sc, im, li, cal)
-        long_model = None
-        if CFG.safe_bets_memory_mix > 0:       # as surfaces.long_memory_model
-            sc2, im2, li2 = ltr.history_examples(hist, cutoff, float("inf"))
-            long_model = make_scorer(pop, stacker, store, sc2, im2, li2, cal)
         # what production keeps out for the whole list before the cutoff
         started = {e["mal_id"] for e in full_hist if e["status"] != "plan_to_watch"}
         skip = (listed | rel.exclusions(full_hist) | sequels
@@ -1297,7 +1362,7 @@ def run(max_eval: int) -> dict[str, dict]:
                 m[f"{prefix}_cover"] = len(b & set(offer)) / len(b)
         nexts = m
 
-        def build() -> tuple[dict, list[int]]:
+        def build(scorer, long_model, li) -> tuple[dict, list[int]]:
             """Safe Bets, Discover and Hidden Gems, as the arm's settings build them."""
             rows = [row_of(store, m) for m in pool_all if m not in skip]
             # as a run with the arm's mix: no long-memory model at 0
@@ -1309,8 +1374,7 @@ def run(max_eval: int) -> dict[str, dict]:
                                      history=hist, cutoff=cutoff)
             gems_rows = [row_of(store, m) for m in gems_all if m not in skip]
             gems_pool, gems = ranked(scorer, gems_rows, li, fam, store, "hidden_gems",
-                                     history=hist, cutoff=cutoff,
-                                     taken=set(top[:CFG.gems_skip_safe_bets]))
+                                     history=hist, cutoff=cutoff)
             gem_ids = [c.mal_id for c in gems]
             # Discover as shown: with config.discover_gems_every every Nth slot
             # from Hidden Gems' list (surfaces.interleave), which is then no tab
@@ -1388,12 +1452,12 @@ def run(max_eval: int) -> dict[str, dict]:
 
         out = {}
         for name, over in ARMS:
-            with arm_settings(over):
-                m, top = build()
+            with arm_settings(over, name):
+                m, top = build(*(fitted() or own if over.keys() & set(ARM_FIT) else own))
             out[name] = (m | nexts, top[:20])
         return out
 
-    groups = [(f"sampled {budget}", budget, max_eval) for budget in BUDGETS]
+    groups = [(f"sampled {budget}", budget, max_eval) for budget in BUDGETS if max_eval > 0]
     if WHOLE_USERS > 0 and ASOF is not None:
         groups.append((WHOLE, 0, WHOLE_USERS))
     for group, budget, most in groups:
@@ -1411,7 +1475,8 @@ def run(max_eval: int) -> dict[str, dict]:
         # hang, as this loop did on 2026-11-15 before that
         todo = []
         for u in C:
-            es = entries[u]
+            # a list can hold a title the snapshot's catalogue lacks
+            es = [e for e in entries[u] if e["mal_id"] in store.rows]
             scored_all = [(e["mal_id"], float(e["score"]), e["at"]) for e in es if e["score"] > 0]
             logged = backlog.backlog(es, BACKLOG_EVAL) if ASOF is not None else set()
             if ASOF is not None:        # everyone's future: what they rated after it
@@ -1624,10 +1689,14 @@ def compare(new: dict, old: dict | None) -> bool:
 
 
 def main() -> int:
+    global ASOF_DAYS, WHOLE_USERS, UNREAD, PART, RETRAIN, BUDGETS
     ap = argparse.ArgumentParser()
     ap.add_argument("--snapshot", action="store_true", help="freeze the data (once)")
     ap.add_argument("--save-baseline", action="store_true")
-    ap.add_argument("--max-eval", type=int, default=300)
+    ap.add_argument("--max-eval", type=int, default=300,
+                    help="users per sampled group (0: whole lists only)")
+    ap.add_argument("--budgets", default="", metavar="N,N",
+                    help=f"the sampled groups' list sizes (default {BUDGETS})")
     ap.add_argument("--asof", type=int, metavar="DAYS", default=182,
                     help="one cutoff for everyone, DAYS before the snapshot (ASOF);"
                          " 0: each user's own split")
@@ -1638,6 +1707,14 @@ def main() -> int:
     ap.add_argument("--arm", action="append", default=[], metavar="NAME:KEY=VALUE[,...]",
                     help="also this arm, from the same fits (ARMS): its results as"
                          " bench/<tag>NAME.json, compared with the base arm's")
+    ap.add_argument("--unread", action="store_true",
+                    help="held-out users the baseline did not read (UNREAD); with --arm")
+    ap.add_argument("--part", default="", metavar="K/N",
+                    help="only the K-th of N fixed parts of the held-out users: choose among"
+                         " arms on 1/2, confirm the choice on 2/2")
+    ap.add_argument("--retrain", action="store_true",
+                    help="train an arm's own learned orders where its settings call for it"
+                         " (train_arms), about ten minutes an arm")
     ap.add_argument("--tag", default="", help="the arm files' prefix (bench/<tag>NAME.json)")
     ap.add_argument("--compare", nargs=2, metavar=("NEW", "BASE"),
                     help="compare two saved runs (latest.json, baseline.json) without running")
@@ -1655,9 +1732,17 @@ def main() -> int:
         global LIVE
         LIVE = pickle.loads(FROZEN.read_bytes()) if FROZEN.exists() else {}
         print(f"live tables frozen: {sorted(LIVE) or 'from this run'}", flush=True)
-    global ASOF_DAYS, WHOLE_USERS
-    ASOF_DAYS, WHOLE_USERS = a.asof, a.whole
+    ASOF_DAYS, WHOLE_USERS, UNREAD, RETRAIN = a.asof, a.whole, a.unread, a.retrain
+    if a.budgets:
+        BUDGETS = tuple(int(x) for x in a.budgets.split(","))
+    if a.part:
+        k, _, n = a.part.partition("/")
+        if not (k.isdigit() and n.isdigit() and 1 <= int(k) <= int(n)):
+            raise SystemExit("--part K/N: 1 <= K <= N")
+        PART = (int(k), int(n))
     ARMS.extend(parse_arm(x) for x in a.arm)
+    if (UNREAD or PART) and (len(ARMS) < 2 or a.save_baseline):
+        raise SystemExit("--unread and --part compare arms with each other: give them --arm")
     if len({name for name, _ in ARMS}) < len(ARMS):
         raise SystemExit("--arm: every arm its own name")
     outs = run(a.max_eval)

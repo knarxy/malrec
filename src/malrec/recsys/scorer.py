@@ -15,7 +15,7 @@ import numpy as np
 
 from ..rank import CONSENSUS_FEATURES, _label
 from .cf import knn_contributors
-from .hybrid import STACK_FEATURES, UserModel, stacker_extras
+from .hybrid import STACK_FEATURES, UserModel
 
 # How each stack input reads to a person. Sign-dependent ones are resolved in
 # _stack_label.
@@ -26,8 +26,6 @@ _STACK_LABELS = {
     "mf": "fits your taste profile",
     "mal_c": "highly rated on MyAnimeList",
     "al_c": "highly rated on AniList",
-    "staff": "by people whose work you rate highly",
-    "tag_cos": "matches your tag profile",
 }
 # MAL lists demographics among the genres; they say who it is marketed to,
 # not what it is, so they never make a title "unfamiliar".
@@ -80,10 +78,6 @@ def reference_titles(store) -> list[int]:
 def _stack_label(name: str, value: float) -> str | None:
     if name == "pop":
         return "a popular title" if value < 0 else "under the radar"
-    if name == "drop":
-        return "rarely dropped" if value < 0 else "often dropped"
-    if name == "polar":
-        return "divides opinion" if value > 0 else "broadly liked"
     return _STACK_LABELS.get(name)
 
 
@@ -97,7 +91,6 @@ _NEGATED = {
     "loved by those who've seen it": "mixed reception from those who've seen it",
     "highly rated on MyAnimeList": "modest MyAnimeList score",
     "highly rated on AniList": "modest AniList score",
-    "by people whose work you rate highly": "by people whose work you rate lower",
     "recommended alongside shows you rate highly": "rarely recommended alongside your favourites",
 }
 
@@ -331,12 +324,11 @@ class HybridScorer:
         lam = um.lam if um.mode in ("blend", "sized") else (0.0 if um.mode == "stack" else 1.0)
         stack_out: list[dict[str, float]] = [{} for _ in ids]
         pers_out: list[dict[str, float]] = [{} for _ in ids]
-        if um.mode in ("blend", "sized", "stack", "hierarchical"):
+        if um.mode in ("blend", "sized", "stack"):
             S = um.stack_inputs(ids)
             C = S * um.stacker.coef_
-            stack_names = STACK_FEATURES + stacker_extras(um.stacker)
             for k in range(len(ids)):
-                for j, name in enumerate(stack_names):
+                for j, name in enumerate(STACK_FEATURES):
                     label = _stack_label(name, S[k, j])
                     if label:
                         stack_out[k][label] = stack_out[k].get(label, 0.0) + C[k, j]
@@ -344,14 +336,11 @@ class HybridScorer:
         if p is not None and p.ridge is not None and p.vocab is not None and lam > 0:
             X = p._features(rows)
             coef = np.asarray(p.ridge.coef_, dtype=float)
-            p_stack = STACK_FEATURES + stacker_extras(p.stacker)
-            names = list(p.vocab.names) + (list(p_stack) if p.with_stack_features else [])
+            names = p.vocab.names
             C = X * coef
             for k in range(len(ids)):
                 for j in np.nonzero(C[k])[0]:
-                    name = names[j]
-                    label = (_stack_label(name, X[k, j]) if name in p_stack
-                             else _label(name, float(X[k, j])))
+                    label = _label(names[j], float(X[k, j]))
                     if label:
                         pers_out[k][label] = pers_out[k].get(label, 0.0) + C[k, j]
         return stack_out, pers_out
@@ -383,8 +372,7 @@ class HybridScorer:
         mean = {lbl: float(np.mean([c.get(lbl, 0.0) for c in contribs.values()]))
                 for lbl in labels} if contribs else {}
         consensus_labels = {_STACK_LABELS.get(n) for n in _STACK_CONSENSUS} | {
-            _label(n) for n in CONSENSUS_FEATURES} | {"a popular title", "under the radar",
-            "rarely dropped", "often dropped", "divides opinion", "broadly liked"}
+            _label(n) for n in CONSENSUS_FEATURES} | {"a popular title", "under the radar"}
         # `novelty` no longer decides the deep-cut flag (kept for the callers)
         from .popularity import deep_cut_ids
         deep = deep_cut_ids()

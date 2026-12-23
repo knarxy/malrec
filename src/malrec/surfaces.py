@@ -239,7 +239,7 @@ def _continuations(user_id: int, model: Model, limit: int,
             [c.final for c in cands], [by_id.get(c.mal_id, {}).get("start_date") for c in cands],
             "fresh" if rule == "learned" else rule, today)
     cands = [cands[k] for k in order]
-    # one per franchise: only the earliest unwatched sequel is actionable
+    # one per franchise: the one the order puts first
     seen, out = set(), []
     for c in cands:
         if c.franchise_id in seen:
@@ -650,40 +650,6 @@ def passed_over(user_id: int) -> dict[int, float]:
             for r in rows}
 
 
-KNOWN_RANK = 300        # popularity rank up to which a title is one everyone has met
-KNOWN_AGE = 2           # years since release from which it counts
-
-
-def known_already(titles, share: float, ref_year: int) -> dict[int, float]:
-    """Order-key adjustment (negative points) for Safe Bets' titles the user
-    has surely come across: `titles` are (mal_id, popularity rank, release
-    year); each loses known_penalty x `share` (the ranking share) per log10
-    step inside the KNOWN_RANK most popular, from KNOWN_AGE years after its
-    release. Empty when known_penalty is 0."""
-    import math
-    pen = settings().known_penalty * share
-    if pen <= 0:
-        return {}
-    out = {}
-    for mal_id, popularity, year in titles:
-        if not popularity or year is None or ref_year - year < KNOWN_AGE:
-            continue
-        steps = math.log10(KNOWN_RANK) - math.log10(max(popularity, 1))
-        if steps > 0:
-            out[mal_id] = -pen * steps
-    return out
-
-
-def _adjusted(surface: str, user_id: int, titles, share: float) -> dict[int, float]:
-    """What a tab's rerank adds to some titles' keys: passed_over (not in
-    Safe Bets), and in Safe Bets known_already."""
-    adjust = passed_over(user_id) if surface in PASSED_TABS else {}
-    if surface == "safe_bets" and settings().known_penalty > 0:
-        known = known_already(titles, share, dt.datetime.now(dt.UTC).year)
-        adjust = {m: adjust.get(m, 0.0) + known.get(m, 0.0) for m in {*adjust, *known}}
-    return adjust
-
-
 def dismissed_franchises(user_id: int) -> set[int]:
     """Franchises of titles marked "Not for me", unless something of the
     franchise is on the user's list (then it was the one title, not the
@@ -910,19 +876,10 @@ def build_surface(user_id: int, surface: str = "discover", limit: int = 50,
         learned = context_for(user_id, model, surface)
         pool = score_candidates(user_id, model, rows, long_model=long_model, mix=mix,
                                 learned=learned, **surface_key(surface), **liked_key(surface))
-        floor = settings().safe_bets_floor
-        if surface == "safe_bets" and floor > -10 and hasattr(model, "baseline"):
-            # a safe bet is one the current model expects the user to rate at
-            # least about their own mean, whatever the ordering bonuses say
-            mean_shown = float(model.calibrate(np.array([model.baseline]))[0])
-            pool = [c for c in pool if c.predicted >= mean_shown + floor]
         cands = rerank(pool, spec.novelty, spec.diversity_weight, limit,
                        considered=seen, profile=genre_profile(user_id),
                        ages=user_age_mix(user_id),
-                       adjust=_adjusted(surface, user_id,
-                                        ((c.mal_id, c.row.get("mal_popularity"),
-                                          c.row.get("season_year")) for c in pool),
-                                        pool[0].personal_share if pool else 0.0))
+                       adjust=passed_over(user_id) if surface in PASSED_TABS else {})
         every = settings().discover_gems_every
         if surface == "discover" and every > 0:
             # one discovery tab: every Nth slot from Hidden Gems' own list,
@@ -1179,9 +1136,7 @@ def _reranked(user_id: int, surface: str, rows: list[dict], filters: Filters,
     ranked = rerank(cands, spec.novelty * scale, spec.diversity_weight,
                     limit=max(upto, rows[0]["build_limit"]), scale_novelty=False,
                     profile=genre_profile(user_id, filters.exclude_genres), ages=ages,
-                    adjust=_adjusted(surface, user_id,
-                                     ((r["mal_id"], r["mal_popularity"], r["season_year"])
-                                      for r in rows), float(rows[0]["personal_share"])))
+                    adjust=passed_over(user_id) if surface in PASSED_TABS else {})
     return [(by_id[c.mal_id], c.final) for c in ranked]
 
 

@@ -37,15 +37,11 @@ def _no_real_mail(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _code_defaults(monkeypatch):
-    """Tests start from the code's defaults, not from what compose switches
-    on: the lab container that runs them on the server (make dev-test)
-    inherits the API's environment. Tests that need one of these on set it
-    themselves."""
+    """Tests run on the ranking settings production runs on (config.py's
+    defaults). Only what the server's environment sets for itself is put back:
+    the lab container that runs them there (make dev-test) inherits it."""
     from malrec.config import settings
     cfg = settings()
     monkeypatch.setattr(cfg, "learning_since", "")
-    monkeypatch.setattr(cfg, "order_ranker_short", 0)
-    monkeypatch.setattr(cfg, "ranker_signal_features", "")
-    monkeypatch.setattr(cfg, "discover_gems_every", 0)
     # no background fits outliving a test's patches
     monkeypatch.setattr(cfg, "model_warmup", False)
