@@ -312,6 +312,25 @@ def test_client_key_is_the_address_the_app_nginx_trusts():
     assert access.client_key(_request("::1", "x" * 8000)) == "?"
 
 
+def test_the_job_logs_are_the_admins(accounts, monkeypatch, tmp_path):
+    _, cl = accounts
+    (tmp_path / "sample.log").write_text("=== 2026-12-26T02:45:01+01:00 nightly sample ===\n"
+                                         "=== 2026-12-26T03:13:50+01:00 done (exit 0) ===\n")
+    monkeypatch.setattr(settings(), "logs_dir", str(tmp_path))
+    s = cl["admin"].get("/admin/system").json()
+    assert s["jobs"]["sample"]["seconds"] == 1729 and s["jobs"]["monthly"] == {"state": "never"}
+    assert s["sample"]["used"] <= s["sample"]["lists"] and s["sample"]["min_scored"] == 5
+    assert [ln["text"] for ln in cl["admin"].get("/admin/system/log/sample").json()] == [
+        "nightly sample", "done (exit 0)"]
+    # a job's name only, never a path
+    assert cl["admin"].get("/admin/system/log/sample.log").status_code == 404
+    assert cl["admin"].get("/admin/system/log/..%2F..%2Fetc%2Fpasswd").status_code == 404
+    for path in ("/admin/system", "/admin/system/log/sample"):
+        for role in ("user", "pending"):
+            assert cl[role].get(path).status_code == 403
+        assert TestClient(app).get(path).status_code == 401
+
+
 def test_only_the_admin_sees_who_is_waiting(accounts):
     _, cl = accounts
     rows = cl["admin"].get("/admin/pending").json()

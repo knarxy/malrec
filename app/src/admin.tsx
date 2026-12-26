@@ -6,6 +6,7 @@ import {
   api, ApiError, type AdminSystem, type AdminUser, type PendingUser, type UsageFunnel,
 } from './api'
 import { useI18n } from './i18n'
+import { Jobs } from './jobs'
 import { SantaHat, Snow } from './snow'
 
 type Tab = 'users' | 'usage' | 'system' | 'report' | 'log'
@@ -268,6 +269,9 @@ function System() {
   if (!s) return <p className="surface-note">{err ?? t('Loading…')}</p>
   const w = s.worker
   const aa = s.auto_approve
+  const locale = lang === 'de' ? 'de-DE' : 'en-GB'
+  const num = (n: number) => n.toLocaleString(locale)
+  const short = (n: number) => n.toLocaleString(locale, { notation: 'compact', maximumFractionDigits: 1 })
   return (
     <>
       {w && (
@@ -306,34 +310,35 @@ function System() {
         </>
       )}
       <h3>{t('adm.jobs')}</h3>
-      {Object.entries(s.jobs).map(([k, j]) => (
-        <div className="admin-row" key={k}>
-          <div>
-            <b>{t(`adm.job.${j.label}`)}</b>{' '}
-            <span className={`badge ${j.ok === true ? 'approved' : j.ok === false ? 'blocked' : 'pending'}`}>
-              {t(`adm.jobstate.${j.state}`)}
-            </span>
-            <div className="surface-note">{t('adm.last_run', { when: when(j.last_run) })}</div>
-            {j.tail && j.tail.length > 0 && <pre className="log-tail">{j.tail.join('\n')}</pre>}
-          </div>
-        </div>
-      ))}
+      <Jobs jobs={s.jobs} liveModel={s.population_model?.id} when={when} />
       <h3>{t('adm.data')}</h3>
-      <div className="stat-grid">
-        {Object.entries(s.counts).map(([k, v]) => (
-          <div className="stat" key={k}><div className="k">{t(`adm.count.${k}`)}</div>
-            <div className="v">{v.toLocaleString(lang === 'de' ? 'de-DE' : 'en-GB')}</div></div>
-        ))}
+      <div className="stat-grid wide">
+        <Stat k={t('adm.count.anime')} v={num(s.counts.anime)} />
+        <Stat k={t('adm.count.lists')} v={num(s.sample.lists)}
+              sub={t('adm.count.lists_sub', { n: num(s.sample.used), min: s.sample.min_scored })} />
+        <Stat k={t('adm.count.entries')} v={short(s.sample.entries)}
+              sub={t('adm.count.entries_sub', { n: short(s.sample.scored) })} />
+        <Stat k={t('adm.count.users')} v={num(s.counts.users)} />
+        <Stat k={t('adm.count.pending')} v={num(s.counts.pending)} />
+        <Stat k={t('adm.count.sessions')} v={num(s.counts.sessions)} />
       </div>
-      <h3>{t('adm.model_backup')}</h3>
+      <h3>{t('adm.model')}</h3>
       <p className="surface-note">
-        {t('adm.population', {
-          id: s.population_model?.id ?? '—', when: when(s.population_model?.created_at),
-          n: s.population_model?.users ?? '—',
-        })}<br />
-        {t('adm.last_backup', { line: s.last_backup || '—' })}
+        {s.population_model ? t('adm.population', {
+          id: s.population_model.id, when: when(s.population_model.created_at),
+          n: num(s.population_model.users),
+        }) : '—'}
       </p>
     </>
+  )
+}
+
+function Stat({ k, v, sub }: { k: string; v: string; sub?: string }) {
+  return (
+    <div className="stat">
+      <div className="k">{k}</div><div className="v">{v}</div>
+      {sub && <div className="k">{sub}</div>}
+    </div>
   )
 }
 

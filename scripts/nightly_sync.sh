@@ -1,11 +1,13 @@
 #!/bin/sh
 # Nightly list sync (scheduled by /etc/cron.d/malrec): re-read every app
 # user's MAL list and rebuild those that changed. Mails the admin only when
-# something failed (malrec.notify).
+# something failed (malrec.notify). The === lines tell the admin panel where a
+# run begins and how it ended (malrec.joblog).
 set -u
 cd /opt/malrec
 mkdir -p logs
 exec >>logs/users.log 2>&1
+echo "=== $(date -Is) nightly list sync ==="
 out=$(flock -w 14400 logs/refresh.lock \
       docker compose --profile lab run --rm -T lab malrec sync users)
 rc=$?
@@ -21,7 +23,9 @@ fi
 # stale ones still serve, so a failure only mails
 if ! flock -w 14400 logs/refresh.lock \
         docker compose --profile lab run --rm -T lab malrec aggregates; then
+    echo "sample aggregates failed (non-fatal)"
     tail -20 logs/users.log | docker exec -i malrec-api malrec notify job-failed --job aggregates \
         >/dev/null 2>&1 || true
 fi
+echo "=== $(date -Is) done (exit $rc) ==="
 exit "$rc"

@@ -6,18 +6,16 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import os
-import re
 import threading
-import time
 from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 
-from . import onboarding, tasks
+from . import joblog, onboarding, tasks
 from .access import Admin
 from .auth import require_csrf
 from .config import settings
-from .db import execute, one, query, scalar
+from .db import execute, one, query, require_one, scalar
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/admin")
@@ -205,36 +203,6 @@ def audit_log(v: Admin) -> list[dict]:
 
 # ----------------------------------------------------------------- system --
 
-# log file -> (job code, how often it should run, in hours). Codes and states
-# are translated by the app (app/src/i18n.tsx, "adm.job.*", "adm.jobstate.*").
-JOBS = {
-    "sample.log": ("sample", 26),
-    "users.log": ("list_sync", 26),
-    "backup.log": ("backup", 26),
-    "upcoming.log": ("upcoming", 24 * 8),
-    "refresh.log": ("monthly", 24 * 32),
-}
-_FAIL = re.compile(r"Traceback|FAILED|failed|Error|skipped", re.IGNORECASE)
-
-
-def _job_status(path: Path, max_age_h: float) -> dict:
-    if not path.exists():
-        return {"state": "never", "ok": None}
-    age_h = (time.time() - path.stat().st_mtime) / 3600
-    lines = [ln for ln in path.read_text(errors="replace").splitlines() if ln.strip()]
-    tail = lines[-40:]
-    # the last run only: from the last start marker, if the job writes one
-    start = max((i for i, ln in enumerate(tail) if ln.startswith("===") and "done" not in ln),
-                default=0)
-    last = tail[start:]
-    failed = any(_FAIL.search(ln) and "non-fatal" not in ln for ln in last)
-    ok = not failed and age_h <= max_age_h
-    return {"ok": ok, "state": "failed" if failed else
-            ("overdue" if age_h > max_age_h else "ok"),
-            "last_run": dt.datetime.fromtimestamp(path.stat().st_mtime, dt.UTC).isoformat(),
-            "tail": last[-6:]}
-
-
 def _auto_approve_status() -> dict:
     limit = settings().auto_approve_limit
     approved = scalar("SELECT count(*) FROM app_user WHERE status='approved'") or 0
@@ -244,29 +212,36 @@ def _auto_approve_status() -> dict:
 
 @router.get("/system")
 def system(v: Admin) -> dict:
+    from .recsys.service import MIN_SCORED
     logs = Path(settings().logs_dir)
-    gm = one("SELECT id, created_at, meta->>'users' AS users FROM global_model WHERE active")
-    backup_line = ""
-    if (logs / "backup.log").exists():
-        bl = [ln for ln in (logs / "backup.log").read_text().splitlines() if ln.strip()]
-        backup_line = bl[-1] if bl else ""
     return {
-        "population_model": gm,
+        "population_model": one("SELECT id, created_at, (meta->>'users')::int AS users"
+                                " FROM global_model WHERE active"),
         "counts": {
             "anime": scalar("SELECT count(*) FROM anime"),
-            "cf_lists": scalar("SELECT count(*) FROM cf_user WHERE state='done'"),
-            "cf_ratings": scalar("SELECT count(*) FROM cf_rating"),
             "users": scalar("SELECT count(*) FROM app_user"),
             "pending": scalar("SELECT count(*) FROM app_user WHERE status='pending'"),
             "sessions": scalar("SELECT count(*) FROM mal_session"),
         },
-        "last_backup": backup_line,
-        "jobs": {name: {"label": label, **_job_status(logs / name, h)}
-                 for name, (label, h) in JOBS.items()},
+        # every stored list; the population model learns from the `used` ones
+        "sample": {"min_scored": MIN_SCORED, **require_one(
+            """SELECT count(*) AS lists, count(*) FILTER (WHERE n_scored >= %s) AS used,
+                      coalesce(sum(n_entries), 0)::bigint AS entries,
+                      coalesce(sum(n_scored), 0)::bigint AS scored
+                 FROM cf_user WHERE state = 'done'""", (MIN_SCORED,))},
+        "jobs": {code: joblog.status(job, logs) for code, job in joblog.JOBS.items()},
         "version": os.environ.get("MALREC_VERSION", ""),
         "worker": tasks.status(),
         "auto_approve": _auto_approve_status(),
     }
+
+
+@router.get("/system/log/{job}")
+def job_log(job: str, v: Admin) -> list[dict]:
+    """The whole log of a scheduled job's last run (malrec.joblog)."""
+    if job not in joblog.JOBS:
+        raise HTTPException(404, "unknown job")
+    return joblog.log_lines(joblog.JOBS[job], Path(settings().logs_dir))
 
 
 # ----------------------------------------------------------------- report --

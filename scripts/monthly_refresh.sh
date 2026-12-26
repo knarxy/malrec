@@ -22,9 +22,13 @@ DRY_RUN=${DRY_RUN:-}
 LOGF=logs/refresh.log
 [ -n "$DRY_RUN" ] && LOGF=logs/refresh-dryrun.log
 exec >>"$LOGF" 2>&1
-# a run that stops on an error tells the admin by mail (malrec.notify)
+# the === lines tell the admin panel where a run begins and how it ended
+# (malrec.joblog); one that stops on an error tells the admin by mail
+# (malrec.notify)
+echo "=== $(date -Is) monthly refresh${DRY_RUN:+ (dry run)} ==="
 on_exit() {
     rc=$?
+    echo "=== $(date -Is) done (exit $rc) ==="
     if [ "$rc" -ne 0 ]; then
         tail -40 "$LOGF" | docker exec -i malrec-api malrec notify job-failed --job monthly \
             >/dev/null 2>&1 || true
@@ -35,7 +39,6 @@ trap on_exit EXIT
 exec 9>logs/refresh.lock
 flock -w 7200 9 || { echo "$(date -Is) lock held for 2 hours; skipped"; exit 1; }
 
-echo "=== $(date -Is) monthly refresh${DRY_RUN:+ (dry run)} ==="
 lab() { docker compose --profile lab run --rm -T lab "$@"; }
 
 if [ -n "$DRY_RUN" ]; then
@@ -88,4 +91,3 @@ lab malrec report || echo "report failed (non-fatal)"
 # the result, by mail to the admin
 printf '%s' "$fit" | docker exec -i malrec-api malrec notify monthly \
     --log "/app/$LOGF" ${DRY_RUN:+--dry-run} || echo "result mail failed (non-fatal)"
-echo "=== $(date -Is) done ==="

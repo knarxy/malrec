@@ -22,9 +22,13 @@ MIN_FREE_GB=20
 mkdir -p "$DIR" /opt/malrec/logs
 chmod 700 "$DIR"
 exec >>/opt/malrec/logs/backup.log 2>&1
-# a failed or skipped backup tells the admin by mail (malrec.notify)
+# the === lines tell the admin panel where a run begins and how it ended
+# (malrec.joblog); a failed or skipped backup tells the admin by mail
+# (malrec.notify)
+echo "=== $(date -Is) nightly backup ==="
 on_exit() {
     rc=$?
+    echo "=== $(date -Is) done (exit $rc) ==="
     if [ "$rc" -ne 0 ]; then
         tail -20 /opt/malrec/logs/backup.log | docker exec -i malrec-api malrec notify job-failed \
             --job backup >/dev/null 2>&1 || true

@@ -48,10 +48,21 @@ class Link:
     def __str__(self) -> str:
         return self.label
 
-# design tokens of the app (app/src/styles.css), as e-mail-safe literals
-BG, PANEL, LINE, TEXT, MUTED = "#0b0d12", "#141821", "#262c38", "#e8eaf0", "#9aa3b5"
-BLUE, MINT, WARN, BAD = "#7cb3ff", "#57d9a3", "#f0a868", "#f07878"
-FONT = "'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif"
+# the app's colours (app/src/styles.css, :root and its dark set), as literals: mail
+# clients know no variables. tests/test_notify.py compares the two.
+LIGHT = {"bg": "#eef0f3", "surface": "#ffffff", "surface-2": "#f5f6f8", "line": "#d5d9e0",
+         "line-soft": "#e4e7ec", "text": "#1b1f27", "muted": "#4b5260", "accent": "#1f4fa8",
+         "on-accent": "#ffffff", "good": "#1d7a4f", "warn": "#a35a12", "bad": "#b42335"}
+DARK = {"bg": "#121418", "surface": "#1b1e24", "surface-2": "#20242b", "line": "#2d323b",
+        "line-soft": "#272b33", "text": "#e6e8ec", "muted": "#a2a8b3", "accent": "#86a9f0",
+        "on-accent": "#0f1420", "good": "#5cc995", "warn": "#e8a25c", "bad": "#f08a95"}
+FONT = "'Source Sans 3','Segoe UI',system-ui,-apple-system,Roboto,Arial,sans-serif"
+# The light set stands inline, where every client reads it. Where the reader's
+# system is dark and the client knows the query, these classes replace it.
+DARK_CSS = "@media (prefers-color-scheme: dark) {" + "".join(
+    [f".c-{k}{{color:{v}!important}}" for k, v in DARK.items()]
+    + [f".b-{k}{{background:{v}!important}}" for k, v in DARK.items()]
+    + [f".l-{k}{{border-color:{v}!important}}" for k, v in DARK.items()]) + "}"
 
 STRINGS: dict[str, dict[str, str]] = {
     "de": {
@@ -263,85 +274,99 @@ def _already(kind: str, key: str) -> bool:
 
 # ------------------------------------------------------------ rendering --
 
+def _look(css: str = "", color: str = "", back: str = "", line: str = "") -> str:
+    """class and style attributes: the light colours inline, with the classes
+    DARK_CSS replaces them by. `line` colours a border `css` has set."""
+    names = [f"{kind}-{name}" for kind, name in (("c", color), ("b", back), ("l", line)) if name]
+    style = [css] if css else []
+    style += [f"color:{LIGHT[color]}"] if color else []
+    style += [f"background:{LIGHT[back]}"] if back else []
+    style += [f"border-color:{LIGHT[line]}"] if line else []
+    return f'class="{" ".join(names)}" style="{";".join(style)}"'
+
+
+def _link(url: str, label: str) -> str:
+    return f'<a href="{html.escape(url)}" {_look(color="accent")}>{html.escape(label)}</a>'
+
+
 def _cell(v) -> str:
-    if isinstance(v, Link):
-        return (f'<a href="{html.escape(v.url)}" style="color:{BLUE};text-decoration:none">'
-                f'{html.escape(v.label)}</a>')
-    return html.escape(str(v))
+    return _link(v.url, v.label) if isinstance(v, Link) else html.escape(str(v))
 
 
 def render(lang: str, title: str, lead: str, sections: list[dict], tone: str = "info",
            badge: str | None = None, button: tuple[str, str] | None = None
            ) -> tuple[str, str]:
-    """(html, text) for one mail. A section is {"h": heading, "rows": [(label,
-    value)], "p": [paragraph], "pre": preformatted text}."""
+    """(html, text) for one mail, flat like the app: a white panel on grey,
+    hairlines, one blue. A section is {"h": heading, "rows": [(label, value)],
+    "p": [paragraph], "pre": preformatted text}."""
     e = html.escape
-    accent = {"ok": MINT, "warn": WARN, "bad": BAD}.get(tone, BLUE)
+    state = {"ok": "good", "warn": "warn", "bad": "bad"}.get(tone, "muted")
     parts: list[str] = []
     text: list[str] = [title, "", lead, ""]
+
+    def row(inner: str, pad: str) -> None:
+        parts.append(f'<tr><td style="padding:{pad}">{inner}</td></tr>')
+
     for s in sections:
         if s.get("h"):
-            parts.append(f'<tr><td style="padding:22px 28px 6px;font:600 12px/1.4 {FONT};'
-                         f'letter-spacing:.08em;text-transform:uppercase;color:{MUTED}">{e(s["h"])}</td></tr>')
+            row(f'<div {_look(f"font:700 16px/1.35 {FONT}", "text")}>{e(s["h"])}</div>',
+                "20px 20px 6px")
             text.append(s["h"].upper())
         if s.get("rows"):
+            cell = "border-top:1px solid;padding:7px {} 7px 0;vertical-align:top;font:400 14px/1.45 " + FONT
             rows = "".join(
-                f'<tr><td style="padding:7px 14px 7px 0;font:400 14px/1.5 {FONT};color:{MUTED};'
-                f'vertical-align:top;white-space:nowrap">{e(str(k))}</td>'
-                f'<td style="padding:7px 0;font:600 14px/1.5 {FONT};color:{TEXT};vertical-align:top">'
-                f'{_cell(v)}</td></tr>'
-                for k, v in s["rows"])
-            parts.append(f'<tr><td style="padding:0 28px"><table role="presentation" width="100%" '
-                         f'cellpadding="0" cellspacing="0" style="border-top:1px solid {LINE}">'
-                         f'{rows}</table></td></tr>')
+                f'<tr><td width="38%" {_look(cell.format("14px"), "muted", line="line-soft")}>'
+                f'{e(str(k))}</td><td {_look(cell.format("0"), "text", line="line-soft")}>'
+                f'{_cell(v)}</td></tr>' for k, v in s["rows"])
+            row(f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0">{rows}</table>',
+                "4px 20px")
             for k, v in s["rows"]:
                 text.append(f"  {k}: {v.url if isinstance(v, Link) else v}")
         for p in s.get("p", []):
-            parts.append(f'<tr><td style="padding:6px 28px;font:400 14px/1.6 {FONT};color:#c9cfdb">'
-                         f'{e(p)}</td></tr>')
+            row(f'<div {_look(f"font:400 14px/1.5 {FONT}", "text")}>{e(p)}</div>', "4px 20px")
             text.append(p)
         if s.get("pre"):
-            parts.append(f'<tr><td style="padding:6px 28px"><pre style="margin:0;padding:12px;'
-                         f'background:{BG};border:1px solid {LINE};border-radius:10px;'
-                         f'font:12px/1.5 Consolas,Menlo,monospace;color:{MUTED};white-space:pre-wrap;'
-                         f'word-break:break-word">{e(s["pre"])}</pre></td></tr>')
+            row("<pre " + _look("margin:0;padding:10px 12px;border:1px solid;border-radius:3px;"
+                                "font:12px/1.5 Consolas,Menlo,monospace;white-space:pre-wrap;"
+                                "word-break:break-word", "muted", "surface-2", "line-soft")
+                + f'>{e(s["pre"])}</pre>', "4px 20px")
             text.append(s["pre"])
         text.append("")
     if button:
         url, label = button
-        parts.append(f'<tr><td style="padding:24px 28px 4px"><table role="presentation" cellpadding="0" '
-                     f'cellspacing="0"><tr><td bgcolor="{BLUE}" style="border-radius:999px;'
-                     f'background:{BLUE};background-image:linear-gradient(90deg,{BLUE},{MINT})">'
-                     f'<a href="{e(url)}" style="display:inline-block;padding:11px 22px;'
-                     f'font:700 14px/1 {FONT};color:#0b1220;text-decoration:none">{e(label)}</a>'
-                     f'</td></tr></table></td></tr>')
+        look = _look(f"display:inline-block;padding:9px 16px;border-radius:4px;font:700 14px/1.2 {FONT};"
+                     "text-decoration:none", "on-accent", "accent")
+        row(f'<a href="{e(url)}" {look}>{e(label)}</a>', "18px 20px 0")
         text += [f"{label}: {url}", ""]
-    pill = (f'<span style="display:inline-block;margin-left:8px;padding:3px 10px;border-radius:999px;'
-            f'border:1px solid {accent};color:{accent};font:600 12px/1.4 {FONT};vertical-align:middle">'
-            f'{e(badge)}</span>') if badge else ""
+    mark = _look("display:inline-block;margin-left:8px;padding:1px 7px;border:1px solid;border-radius:3px;"
+                 f"font:400 12.5px/1.4 {FONT};vertical-align:middle", state, line=state)
+    pill = f"<span {mark}>{e(badge)}</span>" if badge else ""
     footer = _t(lang, "footer")
     base = settings().app_base_url.rstrip("/")
     page = f"""<!doctype html><html lang="{lang}"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark">
-<title>{e(title)}</title></head>
-<body style="margin:0;padding:0;background:{BG}" bgcolor="{BG}">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" bgcolor="{BG}" style="background:{BG}">
-<tr><td align="center" style="padding:28px 12px">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:600px">
-<tr><td style="padding:0 4px 16px"><table role="presentation" cellpadding="0" cellspacing="0"><tr>
-<td style="vertical-align:middle"><img src="cid:malrec-logo" width="34" height="34" alt="" style="display:block;border-radius:9px"></td>
-<td style="vertical-align:middle;padding-left:10px;font:700 20px/1 {FONT};letter-spacing:-0.03em;color:{TEXT}">mal<span style="color:{MINT}">rec</span></td>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark"><meta name="supported-color-schemes" content="light dark">
+<title>{e(title)}</title><style>{DARK_CSS}</style></head>
+<body bgcolor="{LIGHT["bg"]}" {_look("margin:0;padding:0", back="bg")}>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" {_look(back="bg")}>
+<tr><td align="center" style="padding:20px 12px">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" {
+    _look("max-width:600px;border:1px solid;border-radius:4px;text-align:left", back="surface", line="line")}>
+<tr><td {_look("padding:12px 20px;border-bottom:1px solid", line="line")}>
+<table role="presentation" cellpadding="0" cellspacing="0"><tr>
+<td style="vertical-align:middle"><img src="cid:malrec-logo" width="28" height="28" alt="" style="display:block"></td>
+<td {_look(f"vertical-align:middle;padding-left:10px;font:700 20px/1 {FONT};letter-spacing:-0.01em", "accent")
+    }>mal<span {_look(color="text")}>rec</span></td>
 </tr></table></td></tr>
-<tr><td bgcolor="{PANEL}" style="background:{PANEL};border:1px solid {LINE};border-radius:18px;overflow:hidden">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0">
-<tr><td height="4" bgcolor="{accent}" style="height:4px;line-height:4px;font-size:0;background:{accent};background-image:linear-gradient(90deg,{BLUE},{MINT})">&nbsp;</td></tr>
-<tr><td style="padding:26px 28px 6px;font:700 22px/1.3 {FONT};letter-spacing:-0.02em;color:{TEXT}">{e(title)}{pill}</td></tr>
-<tr><td style="padding:4px 28px 4px;font:400 15px/1.6 {FONT};color:#c9cfdb">{e(lead)}</td></tr>
+<tr><td {_look(f"padding:18px 20px 4px;font:700 20px/1.3 {FONT}",
+               "bad" if tone == "bad" else "text")}>{e(title)}{pill}</td></tr>
+<tr><td {_look(f"padding:2px 20px 6px;font:400 15px/1.5 {FONT}", "text")}>{e(lead)}</td></tr>
 {"".join(parts)}
-<tr><td style="padding:22px 28px 26px"></td></tr>
-</table></td></tr>
-<tr><td style="padding:18px 8px;font:400 12px/1.6 {FONT};color:{MUTED};text-align:center">
-{e(footer)} · <a href="{e(base)}" style="color:{BLUE};text-decoration:none">{e(base.split("//")[-1])}</a></td></tr>
+<tr><td style="padding:0 0 20px"></td></tr>
+</table>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:600px">
+<tr><td {_look(f"padding:12px 20px;font:400 12.5px/1.5 {FONT};text-align:left", "muted")}>
+{e(footer)} {_link(base, base.split("//")[-1])}</td></tr>
 </table></td></tr></table></body></html>"""
     text.append(f"-- {footer} {base}")
     return page, "\n".join(text)

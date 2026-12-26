@@ -255,12 +255,21 @@ export interface AdminUser {
   week: Record<string, number>
 }
 
+/** A scheduled job's last run (malrec.joblog.status). */
+export interface JobRun {
+  state: 'ok' | 'partial' | 'failed' | 'overdue' | 'running' | 'never'
+  at?: string
+  seconds?: number | null
+  did?: Record<string, number>
+  problems?: { code: string; who?: string; n?: number; detail?: string }[]
+}
+export interface JobLogLine { at: string | null; text: string; flag: boolean }
+
 export interface AdminSystem {
-  population_model: { id: number; created_at: string; users: string } | null
+  population_model: { id: number; created_at: string; users: number } | null
   counts: Record<string, number>
-  last_backup: string
-  jobs: Record<string, { label: string; ok: boolean | null; state: string;
-    last_run?: string; tail?: string[] }>
+  sample: { lists: number; used: number; min_scored: number; entries: number; scored: number }
+  jobs: Record<string, JobRun>
   auto_approve?: { limit: number; approved: number; left: number | null }
   worker?: {
     state: 'ok' | 'stalled' | 'stuck' | 'never'
@@ -514,6 +523,7 @@ export const api = {
   adminDelete: (id: number) =>
     req<unknown>(`/admin/users/${id}`, { method: 'DELETE', headers: CSRF }),
   adminSystem: () => req<AdminSystem>('/admin/system'),
+  adminJobLog: (job: string) => req<JobLogLine[]>(`/admin/system/log/${encodeURIComponent(job)}`),
   adminLog: () => req<{ admin: string; action: string; target: string | null; at: string }[]>(
     '/admin/log'),
   adminReport: () => req<{ at: string | null; running: boolean; value: unknown }>('/admin/report'),

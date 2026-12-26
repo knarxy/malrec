@@ -51,6 +51,7 @@ _cache: dict = {"global": None, "global_id": None, "store": None, "store_at": 0.
 
 # ------------------------------------------------------------------- data --
 
+MIN_SCORED = 5            # a sampled list with fewer scores teaches the population model nothing
 EPOCH = dt.datetime(2000, 1, 1, tzinfo=dt.UTC)     # a missing date, as load_cf_ratings had it
 
 
@@ -64,7 +65,7 @@ class CfColumns:
     score: np.ndarray       # int8, 0 = unscored
     at: np.ndarray          # float64 seconds since the Unix epoch; NaN = no date
 
-    def scored_users(self, min_scored: int = 5) -> np.ndarray:
+    def scored_users(self, min_scored: int = MIN_SCORED) -> np.ndarray:
         """Users with at least `min_scored` scores (load_cf_ratings' users)."""
         u, n = np.unique(self.user[self.score > 0], return_counts=True)
         return u[n >= min_scored]

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import datetime as dt
+import re
+from pathlib import Path
 
 import pytest
 
@@ -52,6 +54,24 @@ def test_render_escapes_text_and_renders_links_only_from_the_link_type():
     assert '<a href="https://myanimelist.net/profile/x"' in page
     assert "&lt;script&gt;" in page
     assert "https://myanimelist.net/profile/x" in text and "<" not in text.split("\n")[0][:1]
+
+
+def test_mails_look_like_the_app():
+    """The mails kept a look the app had long dropped (2026-12-26)."""
+    css = (Path(__file__).parents[1] / "app/src/styles.css").read_text()
+    light = css[css.index(":root {"):css.index("@media (prefers-color-scheme: dark)")]
+    dark = css[css.index('  :root:not([data-theme="light"]) {'):]
+    for mail, app in ((notify.LIGHT, light), (notify.DARK, dark[:dark.index("}")])):
+        assert mail == {k: re.search(rf"--{k}: (#\w+);", app)[1] for k in mail}
+    page, _ = notify.render("de", "T", "L", [{"h": "H", "rows": [("a", "b")], "p": ["p"], "pre": "x"}],
+                            tone="bad", badge="B", button=("https://malrec.example", "O"))
+    inline = page[page.index("<body"):]
+    assert "gradient" not in page and set(re.findall(r"#[0-9a-f]{6}", inline)) <= set(
+        notify.LIGHT.values())
+    # every colour has the class that turns it dark
+    for name in re.findall(r"[cbl]-([a-z0-9-]+)(?=[ \"])", " ".join(
+            re.findall(r'class="([^"]*)"', inline))):
+        assert name in notify.DARK
 
 
 def test_a_mail_is_html_with_a_text_part_and_the_logo_inline(mailer):
