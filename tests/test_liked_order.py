@@ -5,6 +5,7 @@ deep-cut flag read as of today (surfaces.current_reasons)."""
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from malrec import surfaces
 from malrec.rank import Candidate, OrderTerms, liked_shift
@@ -67,6 +68,53 @@ def test_season_sequels_score_a_later_season_as_where_the_series_starts(monkeypa
     assert a.reasons[0] == {"kind": "starts_with", "mal_id": 10, "title": "Show"}
     assert [r["kind"] for r in a.reasons].count("starts_with") == 1
     assert b.mal_id == 1 and not b.reasons
+
+
+def test_a_series_the_user_is_into_goes_on_instead_of_starting():
+    """"Start with Bunny Girl Senpai" for someone who had it on hold
+    (2026-12-27): also when the named part's prequel is finished."""
+    from malrec.db import execute, scalar
+    from malrec.ingest.store import get_or_create_user
+    try:
+        scalar("SELECT 1")
+    except Exception as e:                      # noqa: BLE001
+        pytest.skip(f"database not reachable: {e}")
+    name, base = "malrec_t_begun", 1_900_000_000       # ids no title has
+    uid = get_or_create_user(name)
+    try:
+        for k, status in enumerate(("watching", "on_hold", "plan_to_watch")):
+            execute("INSERT INTO list_entry (user_id, mal_id, status) VALUES (%s, %s, %s)",
+                    (uid, base + k, status))
+        # 4 follows a finished part, 5 one that is only planned
+        execute("INSERT INTO list_entry (user_id, mal_id, status) VALUES (%s, %s, 'completed')",
+                (uid, base + 10))
+        execute("INSERT INTO relation (src, dst, relation_type, provider) VALUES"
+                " (%s, %s, 'prequel', 'mal'), (%s, %s, 'prequel', 'mal')",
+                (base + 4, base + 10, base + 5, base + 2))
+        items = [{"reasons": [{"kind": "starts_with", "mal_id": base + k}, {"kind": "deep_cut"}]}
+                 for k in range(6)] + [{"reasons": None}]
+        surfaces.mark_begun(uid, items)
+        assert [it["reasons"][0]["begun"] for it in items[:6]] == [
+            True, True, False, False, True, False]
+        assert "begun" not in items[0]["reasons"][1]
+    finally:
+        execute("DELETE FROM relation WHERE src BETWEEN %s AND %s", (base, base + 99))
+        execute("DELETE FROM app_user WHERE mal_username=%s", (name,))
+
+
+def test_reasons_name_titles_in_english_as_the_cards_do(monkeypatch):
+    calls = []
+    monkeypatch.setattr(surfaces, "query", lambda sql, p=None: calls.append(sql) or [
+        {"title": "Show", "title_en": "The Show"}])
+    monkeypatch.setattr(surfaces, "_english", {"at": 0.0, "names": {}})
+    reasons = [{"kind": "starts_with", "mal_id": 10, "title": "Show"},
+               {"kind": "because_you_liked", "title": "Only Romaji", "your_score": 9.0},
+               {"kind": "tags", "tags": ["x"]}]
+    surfaces.add_title_en(reasons)
+    assert [r.get("title_en") for r in reasons] == ["The Show", None, None]
+    assert "title_en" not in reasons[2]
+    surfaces.add_title_en(reasons)
+    assert len(calls) == 1                       # looked up once a day, not per list
 
 
 def test_stored_deep_cut_flags_are_read_as_of_today():

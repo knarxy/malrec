@@ -32,7 +32,7 @@ rate highly and goes looking for the rest.
 |---|---|
 | 🎯 **Safe Bets** | Strong matches backed by your own ratings, not just hype |
 | 🧭 **Discover** | Good fits you would hardly find on your own, with a 💎 hidden gem in every third slot |
-| 📺 **This Season** | What's airing right now, ranked for you, new seasons of series you haven't started included ("Start with ...") |
+| 📺 **This Season** | What's airing right now, ranked for you, new seasons of series you haven't caught up with included ("Start with ...", "Continue with ...") |
 | ⏭️ **Next Up** | The next season of the shows you finished and liked |
 | 📅 **Coming Soon** | Announced sequels and films from franchises you love |
 | 📋 **Plan to Watch** | Your own Plan to Watch, ranked by how much you'll likely enjoy each |

@@ -2,7 +2,7 @@
 // details drawer. Built only from the reasons the API attached (no free text
 // is generated), so every sentence is backed by the model or by the user's own
 // ratings (the "evidence" reason: what they clearly rate above their average).
-import type { ReactNode } from 'react'
+import { createContext, useContext, type ReactNode } from 'react'
 import type { Evidence, Reason, Recommendation } from './api'
 import { useI18n } from './i18n'
 import { TagLink } from './tags'
@@ -26,9 +26,30 @@ function joinList(xs: string[], lang: string): string {
 }
 
 /** Fill {a} / {b} placeholders with bold titles. */
-function withTitles(text: string, a: string, b?: string): ReactNode {
+function withTitles(text: string, a: ReactNode, b?: ReactNode): ReactNode {
   return text.split(/(\{a\}|\{b\})/).map((part, k) =>
     part === '{a}' ? <b key={k}>{a}</b> : part === '{b}' ? <b key={k}>{b}</b> : part)
+}
+
+/** A title as the cards name it: in English where it has an English name. */
+export const nameOf = (x: { title: string; title_en?: string | null }) => x.title_en || x.title
+
+/** Opens a title's details by its id (App). */
+export const OpenTitle = createContext<((mal_id: number) => void) | null>(null)
+
+/** A title named in a sentence, as a link that opens its details here (its
+ *  address is the page on MyAnimeList, for a new tab). A link rather than a
+ *  button: a long title then breaks with the sentence around it. */
+function TitleLink({ of }: { of: { mal_id: number; title: string; title_en?: string | null } }) {
+  const open = useContext(OpenTitle)
+  const { t } = useI18n()
+  if (!open) return <>{nameOf(of)}</>
+  return (
+    <a className="name-link" href={`https://myanimelist.net/anime/${of.mal_id}`} title={t('r.open_title')}
+       onClick={(e) => { e.preventDefault(); e.stopPropagation(); open(of.mal_id) }}>
+      {nameOf(of)}
+    </a>
+  )
 }
 
 /** Up to three plain sentences: what on your list the title is tied to,
@@ -48,21 +69,23 @@ export function Why({ reasons }: { reasons: Reason[] }) {
   const labels = drivers?.items.map((d) => d.label) ?? []
   // the user's tastes it matches: only what their own ratings clearly back
   const traits = pros(reasons).map((e) => e.label).slice(0, 3)
-  const acclaimed = labels.some((l) => CONSENSUS.has(l))
+  // a driver may only count less against this title than against the others:
+  // praise needs one that counts for it
+  const acclaimed = drivers?.items.some((d) => d.weight > 0 && CONSENSUS.has(d.label)) ?? false
   const common = labels.includes('common on lists like yours')
   const profile = labels.some((l) => PROFILE.has(l))
 
   const start = startsWith(reasons)
   const s: ReactNode[] = []
-  if (start) s.push(withTitles(t('x.starts_with'), start.title))
+  if (start) s.push(withTitles(t(start.begun ? 'x.goes_on_with' : 'x.starts_with'), <TitleLink of={start} />))
   if (cont) {
     // a sequel of a title finished without a score has no score to quote
     const key = coming ? 'x.new_in' : cont.your_score ? 'x.continues' : 'x.continues_done'
-    s.push(withTitles(t(key, { s: cont.your_score }), cont.title))
+    s.push(withTitles(t(key, { s: cont.your_score }), nameOf(cont)))
   } else if (liked.length) {
     const two = liked.slice(0, 2)
     s.push(withTitles(t(two.length > 1 ? 'x.fans2' : 'x.fans1',
-      { s1: two[0].your_score, s2: two[1]?.your_score ?? '' }), two[0].title, two[1]?.title))
+      { s1: two[0].your_score, s2: two[1]?.your_score ?? '' }), nameOf(two[0]), two[1] && nameOf(two[1])))
   } else if (common) {
     s.push(t('x.common'))
   }
@@ -138,17 +161,17 @@ export function Reasons({ item }: { item: Recommendation }) {
   // a sequel of a title finished without a score has no score to quote
   const link = cont
     ? withTitles(t(coming ? 'r.line_new_in' : cont.your_score ? 'r.line_continues' : 'r.line_continues0',
-      { s: cont.your_score }), cont.title)
+      { s: cont.your_score }), nameOf(cont))
     : two.length
       ? withTitles(t(two.length > 1 ? 'r.line_liked2' : 'r.line_liked1',
-        { s1: two[0].your_score, s2: two[1]?.your_score ?? '' }), two[0].title, two[1]?.title)
+        { s1: two[0].your_score, s2: two[1]?.your_score ?? '' }), nameOf(two[0]), two[1] && nameOf(two[1]))
       : null
 
   return (
     <div className="reasons">
       <div className="r-links">
         {start && (
-          <div className="r-start">{withTitles(t('r.starts_with'), start.title)}</div>
+          <div className="r-start">{withTitles(t(start.begun ? 'r.goes_on_with' : 'r.starts_with'), <TitleLink of={start} />)}</div>
         )}
         {(coming || item.also_in || gem) && (
           <div className="r-flags">

@@ -4,9 +4,9 @@ import {
   type Prefs, type Profile, type Recommendation, type Surface,
 } from './api'
 import {
-  BrandMark, Card, Controls, Details, SearchBox, Skeletons, ThemeToggle,
+  BrandMark, Card, Controls, Details, filtersFor, SearchBox, Skeletons, ThemeToggle,
 } from './components'
-import { ReasonLegend } from './explain'
+import { OpenTitle, ReasonLegend } from './explain'
 import { SantaHat, Snow, snowSeason } from './snow'
 import { setTheme } from './theme'
 import { track } from './usage'
@@ -361,7 +361,8 @@ function Main({ lang, setLangState }: { lang: Lang; setLangState: (l: Lang) => v
   const [syncWait, setSyncWait] = useState(0)
   const pollRef = useRef<number | undefined>(undefined)
 
-  const filters: Filters = prefs.filters ?? {}
+  const saved: Filters = prefs.filters ?? {}
+  const filters = filtersFor(active, saved)      // what counts on this tab
   // Queueing writes to a MyAnimeList account, so it only appears on your own
   // recommendations, and only once you are signed in. Usage is reported for
   // your own lists only, too.
@@ -396,6 +397,11 @@ function Main({ lang, setLangState }: { lang: Lang; setLangState: (l: Lang) => v
     setDetailFrom(from)
     setTagOnTop(false)
   }, [isOwn, active])
+  // a title named on a card or in the drawer ("Start with ..."): part of what
+  // the tab recommends, so it counts as opened from it
+  const openTitle = useCallback((id: number) => {
+    if (user) api.animeFor(id, user).then((r) => openDetail(r)).catch(() => {})
+  }, [user, openDetail])
 
   // Who is signed in (if anyone). A signed-in user with nothing chosen yet
   // lands on their own recommendations, with the preferences saved to their
@@ -606,6 +612,7 @@ function Main({ lang, setLangState }: { lang: Lang; setLangState: (l: Lang) => v
 
   return (
     <OpenTag.Provider value={openTag}>
+    <OpenTitle.Provider value={openTitle}>
       <header className="topbar">
         <Snow />
         <div className="wrap topbar-inner">
@@ -701,17 +708,14 @@ function Main({ lang, setLangState }: { lang: Lang; setLangState: (l: Lang) => v
           <h1 className="sr-only">{t(`tab.${active}`)}</h1>
           <p className="surface-note">{lang === 'en' ? note : t(`desc.${active}`)}</p>
           <ReasonLegend />
-          <Controls filters={filters} onFilters={(f) => savePrefs({ filters: f })} />
+          <Controls surface={active} filters={saved} onFilters={(f) => savePrefs({ filters: f })} />
         </div>
 
         {error && <div className="error">{error}</div>}
         {items === null && !error && <Skeletons />}
         {items?.length === 0 && (
           <p className="empty">
-            {Object.keys(filters).some((k) => {
-              const v = filters[k as keyof Filters]
-              return Array.isArray(v) ? v.length > 0 : v !== undefined
-            }) ? t('empty.filtered')
+            {Object.keys(filters).length > 0 ? t('empty.filtered')
               : active === 'next_up' ? t('empty.next_up')
               : active === 'plan_to_watch' ? t('empty.plan_to_watch')
               : active === 'coming_soon' ? t('empty.coming_soon')
@@ -754,6 +758,7 @@ function Main({ lang, setLangState }: { lang: Lang; setLangState: (l: Lang) => v
       {together && <Together onClose={() => setTogether(false)} linkToken={linkToken}
                              onLinkDone={() => setLinkToken(null)} />}
       <Footer />
+    </OpenTitle.Provider>
     </OpenTag.Provider>
   )
 }

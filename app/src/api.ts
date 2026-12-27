@@ -4,15 +4,16 @@
 const BASE = import.meta.env.VITE_API_BASE ?? '/api'
 
 export type Reason =
-  | { kind: 'because_you_liked'; title: string; your_score: number }
-  | { kind: 'continues'; title: string; your_score: number }
+  | { kind: 'because_you_liked'; title: string; title_en?: string | null; your_score: number }
+  | { kind: 'continues'; title: string; title_en?: string | null; your_score: number }
   | { kind: 'coming'; date: string | null }
   | { kind: 'tags'; tags: string[] }
   | { kind: 'same_franchise' }
   | { kind: 'deep_cut' }
   /** This Season: a later season of a series the user has not reached, scored as
-   *  where the series starts for them (mal_id, title) */
-  | { kind: 'starts_with'; mal_id: number; title: string }
+   *  where the series starts for them (mal_id, title), or goes on if they are
+   *  already into it (begun) */
+  | { kind: 'starts_with'; mal_id: number; title: string; title_en?: string | null; begun?: boolean }
   /** what the user's own ratings clearly say about the title's attributes */
   | { kind: 'evidence'; items: Evidence[] }
   | {
@@ -182,9 +183,7 @@ export interface Breakdown {
   raw: number
   calibration: { slope: number; intercept: number; source?: 'own' | 'population' }
   shown: number
-  up: { label: string; value: number }[]
-  down: { label: string; value: number }[]
-  because_you_liked: { title: string; your_score: number; weight: number }[]
+  because_you_liked: { title: string; title_en?: string | null; your_score: number; weight: number }[]
   /** what the user's own ratings clearly say about the title's attributes
       (lift = series-level mean minus their own), best evidenced first */
   evidence?: Evidence[]
@@ -326,6 +325,7 @@ export interface SearchHit {
 export interface SimilarHit {
   mal_id: number
   title: string
+  title_en: string | null
   mal_mean: number | null
   picture_medium: string | null
   similarity: number

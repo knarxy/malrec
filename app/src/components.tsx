@@ -3,7 +3,7 @@ import {
   api, ApiError, type Breakdown, type Evidence, type Filters,
   type Reason, type Recommendation, type SearchHit, type SimilarHit,
 } from './api'
-import { Likely, POPULARITY, Reasons, startsWith, Why } from './explain'
+import { Likely, nameOf, POPULARITY, Reasons, startsWith, Why } from './explain'
 import { useI18n } from './i18n'
 import { TagLink } from './tags'
 import { effectiveTheme, setTheme, type Theme } from './theme'
@@ -390,7 +390,7 @@ function WhyPanel({ user, mal_id, surface, rank, rated }: {
     <li key="fans"><span className="sgn-up">+</span>
       <span>{t('why2.fans')}{' '}
         {liked.map((l, k) => (
-          <span key={l.title}><b>{l.title}</b> ({l.your_score}){k < liked.length - 1 ? ` ${t('and')} ` : ''}</span>
+          <span key={l.title}><b>{nameOf(l)}</b> ({l.your_score}){k < liked.length - 1 ? ` ${t('and')} ` : ''}</span>
         ))}
       </span>
     </li>
@@ -648,7 +648,7 @@ export function Details({
               <button key={s.mal_id} style={{ cursor: 'default' }}>
                 {s.picture_medium && <img src={s.picture_medium} alt="" />}
                 <span>
-                  <span className="t">{s.title}</span><br />
+                  <span className="t">{nameOf(s)}</span><br />
                   <span className="s">
                     {t('{p}% match', { p: (s.similarity * 100).toFixed(0) })}
                     {s.mal_mean ? ` · ★ ${s.mal_mean.toFixed(2)}` : ''}
@@ -671,6 +671,21 @@ export function Details({
 
 const MEDIA_TYPES = ['tv', 'movie', 'ona', 'ova', 'special']
 
+/** What a tab's filters leave out because it cannot tell its titles apart:
+ *  the release year where all are new or still to come, and OVAs and
+ *  specials where the tab never has any (surfaces.py, SPECS' formats). */
+const UNDATED = new Set(['this_season', 'coming_soon'])
+const ANY_FORMAT = new Set(['side_stories', 'plan_to_watch'])
+const formatsOf = (surface: string) =>
+  (ANY_FORMAT.has(surface) ? MEDIA_TYPES : MEDIA_TYPES.filter((m) => m !== 'ova' && m !== 'special'))
+
+/** The saved filters as they count on this tab: they are kept across tabs,
+ *  and one this tab does not offer must not thin it out unseen. */
+export function filtersFor(surface: string, f: Filters): Filters {
+  const on = { ...f, media_types: f.media_types?.filter((m) => formatsOf(surface).includes(m)) }
+  return clean(UNDATED.has(surface) ? { ...on, year_min: undefined, year_max: undefined } : on)
+}
+
 /** Length and release presets: most choices are one of a few ranges, so a
  *  tap instead of two number fields; "custom" keeps the fields for the rest. */
 interface Range { key: string; min?: number; max?: number }
@@ -691,8 +706,10 @@ const preset = (ranges: Range[], min?: number, max?: number) =>
  *  (Baymard: applied filters visible above the results). The choices open
  *  in a popover, on a phone in a bottom sheet: format as chips, length and
  *  release as presets with a custom range, genres to hide as a searchable
- *  list. Every change applies at once; controlled, the parent persists them. */
-export function Controls({ filters, onFilters }: {
+ *  list. Every change applies at once; controlled, the parent persists them.
+ *  Shows and clears only what counts on this tab (filtersFor). */
+export function Controls({ surface, filters: saved, onFilters }: {
+  surface: string
   filters: Filters
   onFilters: (f: Filters) => void
 }) {
@@ -715,8 +732,10 @@ export function Controls({ filters, onFilters }: {
   }, [open])
 
   const year = new Date().getFullYear()
+  const filters = filtersFor(surface, saved)
   const chips = filterChips(filters, year, t, label)
-  const set = (patch: Partial<Filters>) => onFilters(clean({ ...filters, ...patch }))
+  const set = (patch: Partial<Filters>) => onFilters(clean({ ...saved, ...patch }))
+  const clear = () => set(Object.assign({}, ...chips.map((c) => c.clear)))
 
   return (
     <div className="controls" ref={box}>
@@ -739,7 +758,7 @@ export function Controls({ filters, onFilters }: {
           </button>
         ))}
         {chips.length > 1 && (
-          <button className="button-link fclear" onClick={() => onFilters({})}>{t('f.clear')}</button>
+          <button className="button-link fclear" onClick={clear}>{t('f.clear')}</button>
         )}
       </div>
       {open && (
@@ -748,14 +767,14 @@ export function Controls({ filters, onFilters }: {
           <div className="fpanel" role="dialog" aria-label={t('Filters')}>
             <div className="fpanel-head">
               <b>{t('Filters')}</b>
-              <button className="button-link" onClick={() => onFilters({})} disabled={!chips.length}>
+              <button className="button-link" onClick={clear} disabled={!chips.length}>
                 {t('f.clear')}
               </button>
             </div>
             <fieldset className="fsec">
               <legend>{t('Format')}</legend>
               <div className="fopts">
-                {MEDIA_TYPES.map((m) => {
+                {formatsOf(surface).map((m) => {
                   const on = !!filters.media_types?.includes(m)
                   return (
                     <button key={m} className={`fopt${on ? ' on' : ''}`} aria-pressed={on}
@@ -769,9 +788,11 @@ export function Controls({ filters, onFilters }: {
             <RangePick legend={t('f.length')} ranges={LENGTHS} prefix="len" min={filters.eps_min}
                        max={filters.eps_max} floor={0}
                        onPick={(min, max) => set({ eps_min: min, eps_max: max })} />
-            <RangePick legend={t('f.years')} ranges={eras(year)} prefix="yr" min={filters.year_min}
-                       max={filters.year_max} floor={1950}
-                       onPick={(min, max) => set({ year_min: min, year_max: max })} />
+            {!UNDATED.has(surface) && (
+              <RangePick legend={t('f.years')} ranges={eras(year)} prefix="yr" min={filters.year_min}
+                         max={filters.year_max} floor={1950}
+                         onPick={(min, max) => set({ year_min: min, year_max: max })} />
+            )}
             <GenrePick genres={genres} hidden={filters.exclude_genres ?? []}
                        onChange={(g) => set({ exclude_genres: g })} />
             <div className="fpanel-foot">

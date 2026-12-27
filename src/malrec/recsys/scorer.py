@@ -85,8 +85,7 @@ def _stack_label(name: str, value: float) -> str | None:
 # contribution under one of them reads as its opposite ("− fits your taste
 # profile" would say the reverse of what it means).
 _NEGATED = {
-    "fits your taste profile": "outside your usual taste",
-    "similar to shows you rated highly": "unlike shows you rated highly",
+    "better liked by viewers with your taste": "less liked by viewers with your taste",
     "matches your tag profile": "tags unlike your favourites",
     "loved by those who've seen it": "mixed reception from those who've seen it",
     "highly rated on MyAnimeList": "modest MyAnimeList score",
@@ -95,8 +94,19 @@ _NEGATED = {
 }
 
 
+# A reason in "Why this?" moves its side by at least this much: anything
+# smaller is lost in the rounding of the score a card shows.
+REASON_MIN = 0.05
+
+
 def signed_label(label: str, value: float) -> str:
     return _NEGATED.get(label, label) if value < 0 else label
+
+
+# The population's readings of the user's own ratings, as one reason
+# (HybridScorer.taste_lift).
+TASTE_INPUTS = ("knn", "knn_x_support", "mf")
+TASTE_LIFT = "better liked by viewers with your taste"
 
 
 class HybridScorer:
@@ -213,9 +223,7 @@ class HybridScorer:
         None without a personal model."""
         if getattr(self, "_disagree_ref", False) is False:
             self._disagree_ref = None
-            rated = getattr(self, "_scores", {})
-            ids = [m for m in reference_titles(self.um.store) if m not in rated]
-            st, pe = self.um.predict_parts(ids[:DISAGREE_REF])
+            st, pe = self.um.predict_parts(self._reference_ids())
             ok = ~(np.isnan(st) | np.isnan(pe))
             if ok.sum() >= 20 and st[ok].std() > 1e-6 and pe[ok].std() > 1e-6:
                 st, pe = st[ok], pe[ok]
@@ -223,6 +231,39 @@ class HybridScorer:
                     float(st.mean()), float(st.std()), float(pe.mean()), float(pe.std()),
                     float(np.corrcoef(st, pe)[0, 1]))
         return self._disagree_ref
+
+    def _reference_ids(self) -> list[int]:
+        """The DISAGREE_REF most-scored titles the user has not rated."""
+        rated = getattr(self, "_scores", {})
+        return [m for m in reference_titles(self.um.store) if m not in rated][:DISAGREE_REF]
+
+    def taste_lift(self, mal_id: int) -> float:
+        """How much better viewers who rate like this user take the title than
+        viewers do on average, in the population's points: its kNN and matrix
+        factorisation terms, against what they come to on the well-known
+        titles the user has not rated.
+
+        Their zero is not neutral. Both start from how far the user's ratings
+        lie from their mean plus the title's bias, and that mean already holds
+        the good titles they mostly watch: the terms are negative on the
+        median title for all 20 accounts, by 0.06 to 1.1 points (2026-12-27).
+        Read from zero, two of three top picks were "outside your usual taste"
+        or "unlike shows you rated highly". Only the reason is read this way:
+        the stacker is fitted on the terms as they are."""
+        j = [STACK_FEATURES.index(n) for n in TASTE_INPUTS]
+        known = STACK_FEATURES.index("known")
+
+        def terms(ids: list[int]) -> np.ndarray:
+            S = self.um.stack_inputs(ids)
+            return (S[:, j] @ self.um.stacker.coef_[j])[S[:, known] > 0]
+        own = terms([mal_id])
+        if not len(own):                # too few raters for either
+            return 0.0
+        usual = self.__dict__.get("_usual_taste")
+        if usual is None:
+            ref = terms(self._reference_ids())
+            usual = self._usual_taste = float(np.median(ref)) if len(ref) else 0.0
+        return float(own[0]) - usual
 
     def acclaim_lift(self, ids: list[int]) -> np.ndarray:
         """Per item, the part of the personal model's prediction above the
@@ -427,9 +468,9 @@ class HybridScorer:
     def breakdown(self, mal_id: int, on_list: bool = True) -> dict | None:
         """Everything behind one prediction, for the "Why this?" panel:
         your average, what the population layer and the personal model each
-        predict and how they are weighted, the calibration to the shown
-        score, every driver pushing it up or down, and the rated titles that
-        vouch for it through real co-ratings."""
+        predict, what moves each and how they are weighted, the calibration
+        to the shown score, and the rated titles that vouch for it through
+        real co-ratings."""
         rows = self.rows([mal_id])
         if not rows:
             return None
@@ -443,12 +484,6 @@ class HybridScorer:
         p = self.personal
         if p is not None and lam > 0:
             personal = float(p._predict_known(rows)[0])
-        contrib = self._contributions([mal_id], rows)[0]
-        items = sorted(((lbl, float(v)) for lbl, v in contrib.items() if abs(v) >= 0.005),
-                       key=lambda x: -abs(x[1]))
-        up = [{"label": lbl, "value": round(v, 3)} for lbl, v in items if v > 0][:8]
-        down = [{"label": signed_label(lbl, v), "value": round(v, 3)}
-                for lbl, v in items if v < 0][:6]
         liked = [{"title": self._titles.get(rid, str(rid)), "your_score": self._scores.get(rid),
                   "weight": round(float(w), 3)}
                  for rid, w in knn_contributors(um.fold, mal_id, top=5)
@@ -463,12 +498,16 @@ class HybridScorer:
                   else "own")
 
         def side(c: dict[str, float]) -> dict:
-            its = sorted(((lbl, float(v)) for lbl, v in c.items() if abs(v) >= 0.01),
+            its = sorted(((lbl, float(v)) for lbl, v in c.items() if abs(v) >= REASON_MIN),
                          key=lambda x: -abs(x[1]))
             return {"up": [{"label": lbl, "value": round(v, 3)} for lbl, v in its if v > 0][:4],
                     "down": [{"label": signed_label(lbl, v), "value": round(v, 3)}
                              for lbl, v in its if v < 0][:3]}
         st_c, pe_c = self._side_contributions([mal_id], rows)
+        own = {_STACK_LABELS[n] for n in TASTE_INPUTS}
+        crowd = {lbl: v for lbl, v in st_c[0].items() if lbl not in own}
+        if st_c[0]:
+            crowd[TASTE_LIFT] = self.taste_lift(mal_id)
         return {
             "your_mean": round(float(um.fold.mu), 2),
             "population": round(stack, 2),
@@ -481,9 +520,9 @@ class HybridScorer:
             "calibration": {"slope": round(float(a), 3), "intercept": round(float(b), 3),
                             "source": source},
             "shown": round(float(np.clip(a * raw + b, 1.0, 10.0)), 2),
-            "up": up, "down": down, "because_you_liked": liked,
+            "because_you_liked": liked,
             # each side's own reasons, in that side's points (the "two voices")
-            "sides": {"population": side(st_c[0]),
+            "sides": {"population": side(crowd),
                       "personal": side(pe_c[0]) if personal is not None else None},
         }
 

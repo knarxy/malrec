@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -549,6 +550,26 @@ def derived_ids() -> frozenset[int]:
             "SELECT DISTINCT src FROM relation"
             " WHERE relation_type IN ('parent_story', 'full_story')")))
     return _derived["ids"]
+
+
+_english: dict = {"at": 0.0, "names": {}}
+
+
+def add_title_en(named: Iterable[dict]) -> None:
+    """The English title next to every reason's title, in place, as the cards
+    carry it (the app shows title_en where there is one): a stored reason
+    names a title the way MAL's main title does, in romaji. By that title, as
+    not every reason has the id; one that several entries share with
+    different English names stays as it is. Cached for a day - looked up per
+    list it took 0.16 s."""
+    import time
+    if not _english["names"] or time.time() - _english["at"] > 86400:
+        _english.update(at=time.time(), names={r["title"]: r["title_en"] for r in query(
+            "SELECT title, min(title_en) AS title_en FROM anime GROUP BY title"
+            " HAVING count(title_en) = count(*) AND count(DISTINCT title_en) = 1")})
+    for x in named:
+        if x.get("title"):
+            x["title_en"] = _english["names"].get(x["title"])
 
 
 _sequels: dict = {"at": 0.0, "ids": frozenset()}
@@ -1098,6 +1119,28 @@ def mark_shared(user_id: int, surface: str, items: list[dict]) -> list[dict]:
         if it["mal_id"] in ids:
             it["also_in"] = "safe_bets"
     return items
+
+
+def mark_begun(user_id: int, items: list[dict]) -> None:
+    """Say of each "starts with" reason whether the user is already into the
+    series, in place: the part it names is being watched or on hold, or the
+    one before it is finished. The card then says "continue with". Read with
+    the card, as the list may have changed since the build."""
+    starts = [x for it in items for x in it.get("reasons") or [] if x.get("kind") == "starts_with"]
+    if not starts:
+        return
+    begun = {r["mal_id"] for r in query("""
+        SELECT s.mal_id FROM unnest(%(ids)s::int[]) AS s(mal_id)
+         WHERE EXISTS (SELECT 1 FROM list_entry le
+                        WHERE le.user_id = %(uid)s AND le.mal_id = s.mal_id
+                          AND le.status IN ('watching', 'on_hold'))
+            OR EXISTS (SELECT 1 FROM relation r
+                         JOIN list_entry le ON le.user_id = %(uid)s AND le.mal_id = r.dst
+                        WHERE r.src = s.mal_id AND r.relation_type = 'prequel'
+                          AND le.status = 'completed')""",
+        {"uid": user_id, "ids": [x["mal_id"] for x in starts]})}
+    for x in starts:
+        x["begun"] = x["mal_id"] in begun
 
 
 def _readable(rows: list[dict], surface: str, filters: Filters) -> list[dict]:

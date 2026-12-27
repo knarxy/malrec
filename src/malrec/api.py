@@ -32,7 +32,9 @@ from .surfaces import (
     SPECS,
     Filters,
     _Share,
+    add_title_en,
     build_surface,
+    mark_begun,
     mark_shared,
     read_ranked,
     shown_surfaces,
@@ -146,6 +148,8 @@ def recommendations(
         build_surface(uid, surface, limit=max(limit + offset, 50))
         items = read_ranked(uid, surface, limit, offset, filters)
     mark_shared(uid, surface, items)
+    mark_begun(uid, items)
+    add_title_en(x for it in items for x in it.get("reasons") or [])
     return {"surface": surface, "description": SPECS[surface].description,
             "count": len(items), "items": items}
 
@@ -162,6 +166,7 @@ def explain(mal_id: int, v: Approved, user: str | None = None, surface: str = "d
     if out is None:
         raise HTTPException(404, "No prediction for that title.")
     from . import taste
+    add_title_en(out["because_you_liked"])
     out["evidence"] = taste.evidence_for(uid, mal_id)
     # the placement only for a title on this tab's list: opened from search or
     # the tag panel it used to show another tab's terms (audit 2026-10-23, FE-2)
@@ -339,8 +344,8 @@ def similar_titles(mal_id: int, limit: int) -> list[dict]:
     top = head[np.argsort(-sim[head], kind="stable")]
     ids = [int(store.vec_ids[i]) for i in top]
     rows = {r["mal_id"]: r for r in query(
-        "SELECT mal_id, title, mal_mean, picture_medium FROM anime WHERE mal_id = ANY(%s)",
-        (ids,))}
+        "SELECT mal_id, title, title_en, mal_mean, picture_medium FROM anime"
+        " WHERE mal_id = ANY(%s)", (ids,))}
     return [{**rows[m], "similarity": float(sim[i])} for m, i in zip(ids, top) if m in rows]
 
 

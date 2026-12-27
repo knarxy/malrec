@@ -210,7 +210,9 @@ full of this year's. The two work as one: neither can be switched off or
 measured alone (`genre_calibration` in the config says why).
 
 Filters narrow each tab's stored shortlist (up to 300 titles) and re-rank it on
-read as it was built; nothing is refitted.
+read as it was built; nothing is refitted. A tab offers only the filters that
+tell its titles apart: no release year on This Season and Coming Soon, OVAs and
+specials only on Side Stories and Plan to Watch.
 
 ## 4. Tabs
 
@@ -324,7 +326,11 @@ personal side comes from the user's own ratings of a genre, theme, studio, era
 or length (`taste.evidence_for`), not from the model's largest terms, of which
 only 15 % were backed by those ratings: a line needs enough different series, a
 clear difference, and has to survive Benjamini-Hochberg over all tests of the
-list.
+list. The population's side names what moves it by 0.05 points or more; its two
+readings of the user's own ratings (kNN, matrix factorisation) are one line,
+viewers with the same taste like the title better, or less, than others do. It
+is read from what they come to on the median well-known title: their zero is
+not neutral, as the user's mean already holds the good titles they mostly watch.
 
 **Profile** (`taste.py`): one card per question, each only with what the list
 supports; every series counts once. Labels a page should not announce about

@@ -710,9 +710,51 @@ def test_side_contributions_recombine_to_the_blend():
 
 def test_negative_reasons_read_as_their_opposite():
     from malrec.recsys.scorer import signed_label
-    assert signed_label("fits your taste profile", -0.3) == "outside your usual taste"
-    assert signed_label("fits your taste profile", 0.3) == "fits your taste profile"
+    assert signed_label("highly rated on AniList", -0.3) == "modest AniList score"
+    assert signed_label("highly rated on AniList", 0.3) == "highly rated on AniList"
     assert signed_label("Revenge", -0.1) == "Revenge"
+
+
+def test_the_populations_taste_line_is_read_from_the_users_usual_value():
+    """"Bunny Girl Senpai" (2026-12-27): kNN and matrix factorisation at
+    -0.14 read "unlike shows you rated highly" and "outside your usual
+    taste", beside three genres the user rates above their average and the
+    favourites whose fans like it - while the median title stood at -0.18."""
+    from types import SimpleNamespace
+
+    from malrec.recsys.hybrid import STACK_FEATURES
+    from malrec.recsys.scorer import HybridScorer
+
+    inputs = {1: {"known": 1, "bias": 0.5, "knn": -0.02, "mf": -0.12},          # as usual
+              2: {"known": 1, "bias": 0.5, "knn": -0.2, "mf": -0.2},            # below it
+              3: {"known": 1, "bias": 0.5, "knn": 0.1, "mf": -0.1, "mal_c": -0.03},
+              4: {"bias": 0.5}}                                                 # hardly rated
+    usual = {m: {"known": 1, "mf": -0.18 + d} for m, d in zip(range(10, 15), (-.3, -.1, 0, .1, .3))}
+    usual |= {15: {}, 16: {"known": 1, "mf": 3.0}}       # not known; rated by the user
+    inputs |= usual
+
+    def stack_inputs(ids):
+        return np.array([[inputs[m].get(f, 0.0) for f in STACK_FEATURES] for m in ids])
+    um = SimpleNamespace(
+        mode="stack", lam=0.0, inner=None, ridge=None, vocab=None, stack_inputs=stack_inputs,
+        stacker=SimpleNamespace(coef_=np.array([0.0 if f == "known" else 1.0
+                                                for f in STACK_FEATURES])),
+        stack=lambda ids: np.array([7.5]), predict=lambda ids: np.array([7.5]),
+        rows=lambda ids: [{"mal_id": m} for m in ids],
+        store=SimpleNamespace(_disagree_titles=list(usual)),
+        fold=SimpleNamespace(mu=7.0, J=np.zeros(0), model=SimpleNamespace(index={})))
+    sc = HybridScorer(um, "stack", {}, {}, (1.0, 0.0), {16: 9.0}, {})
+
+    def crowd(mal_id):
+        side = sc.breakdown(mal_id)["sides"]["population"]
+        return [[r["label"] for r in side[k]] for k in ("up", "down")]
+    assert sc.taste_lift(1) == pytest.approx(0.04)
+    loved = "loved by those who've seen it"
+    assert crowd(1) == [[loved], []]                     # neither for nor against
+    assert crowd(2) == [[loved], ["less liked by viewers with your taste"]]
+    # one line, and none for what the shown score rounds away (mal_c)
+    assert crowd(3) == [[loved, "better liked by viewers with your taste"], []]
+    assert crowd(4) == [[loved], []]
 
 
 def test_acclaim_penalty_hits_lift_from_acclaim_and_fades_with_evidence(monkeypatch):
