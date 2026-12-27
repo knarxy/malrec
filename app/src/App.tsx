@@ -4,8 +4,9 @@ import {
   type Prefs, type Profile, type Recommendation, type Surface,
 } from './api'
 import {
-  BrandMark, Card, Controls, Details, filtersFor, SearchBox, Skeletons, ThemeToggle,
+  BrandMark, Card, Controls, filtersFor, SearchBox, Skeletons, ThemeToggle,
 } from './components'
+import { Details } from './details'
 import { OpenTitle, ReasonLegend } from './explain'
 import { SantaHat, Snow, snowSeason } from './snow'
 import { setTheme } from './theme'
@@ -336,13 +337,11 @@ function Main({ lang, setLangState }: { lang: Lang; setLangState: (l: Lang) => v
   const [items, setItems] = useState<Recommendation[] | null>(null)
   const [note, setNote] = useState('')
   const [profile, setProfile] = useState<Profile | null>(null)
-  const [detail, setDetail] = useState<Recommendation | null>(null)
-  // where the open drawer came from: a tab (undefined), 'search' or 'tag'
-  const [detailFrom, setDetailFrom] = useState<string | undefined>()
+  // the open details; a title opened from another's lies over them, so the way
+  // back finds them as they were left. from: a tab (undefined), 'search', ...
+  const [details, setDetails] = useState<{ item: Recommendation; from?: string }[]>([])
   const [searchOpen, setSearchOpen] = useState(false)     // the phone layout's search row
   const [tag, setTag] = useState<string | null>(null)
-  const [tagOnTop, setTagOnTop] = useState(false)
-  const openTag = useCallback((t: string) => { setTag(t); setTagOnTop(true) }, [])
   // the profile page, from the account menu; #profile keeps it across a reload
   // and lets the browser's back button return to the lists
   const [page, setPage] = useState<'lists' | 'profile'>(
@@ -393,14 +392,15 @@ function Main({ lang, setLangState }: { lang: Lang; setLangState: (l: Lang) => v
   }, [])
   const openDetail = useCallback((r: Recommendation, from?: string) => {
     if (isOwn) track({ kind: 'details_open', surface: from ?? active, mal_id: r.mal_id, rank: r.rank })
-    setDetail(r)
-    setDetailFrom(from)
-    setTagOnTop(false)
+    // a second click while the first was loading
+    setDetails((open) => (open[open.length - 1]?.item.mal_id === r.mal_id ? open : [...open, { item: r, from }]))
   }, [isOwn, active])
-  // a title named on a card or in the drawer ("Start with ..."): part of what
-  // the tab recommends, so it counts as opened from it
-  const openTitle = useCallback((id: number) => {
-    if (user) api.animeFor(id, user).then((r) => openDetail(r)).catch(() => {})
+  const closeDetails = useCallback(() => setDetails([]), [])
+  const backInDetails = useCallback(() => setDetails((open) => open.slice(0, -1)), [])
+  // a title named on a card or in another's details ("Start with ..."): part of
+  // what the tab recommends, so it counts as opened from it
+  const openTitle = useCallback((id: number, from?: string) => {
+    if (user) api.animeFor(id, user).then((r) => openDetail(r, from)).catch(() => {})
   }, [user, openDetail])
 
   // Who is signed in (if anyone). A signed-in user with nothing chosen yet
@@ -491,6 +491,10 @@ function Main({ lang, setLangState }: { lang: Lang; setLangState: (l: Lang) => v
   const onRated = useCallback(() => {
     watchRefresh(t('Updating your recommendations…'))
   }, [watchRefresh, t])
+
+  const onStatus = useCallback((id: number, list_status: string | null, list_score: number) => {
+    setItems((cur) => cur && cur.map((it) => (it.mal_id === id ? { ...it, list_status, list_score } : it)))
+  }, [])
 
   const signedOut = useCallback(() => {
     window.clearInterval(pollRef.current)
@@ -611,7 +615,7 @@ function Main({ lang, setLangState }: { lang: Lang; setLangState: (l: Lang) => v
   }
 
   return (
-    <OpenTag.Provider value={openTag}>
+    <OpenTag.Provider value={setTag}>
     <OpenTitle.Provider value={openTitle}>
       <header className="topbar">
         <Snow />
@@ -733,6 +737,7 @@ function Main({ lang, setLangState }: { lang: Lang; setLangState: (l: Lang) => v
                 onOpen={openDetail}
                 canQueue={isOwn}
                 onRated={onRated}
+                onStatus={onStatus}
               />
             ))}
           </div>
@@ -740,20 +745,16 @@ function Main({ lang, setLangState }: { lang: Lang; setLangState: (l: Lang) => v
         </>)}
       </main>
 
-      {/* whichever was opened last lies on top */}
-      {tag && tagOnTop && detail && (
-        <Details key={detail.mal_id} item={detail} user={user} surface={active} from={detailFrom}
-                 canRate={isOwn} onClose={() => setDetail(null)} onRated={onRated} />
-      )}
       {tag && (
         <TagPanel tag={tag} user={user} onClose={() => setTag(null)} onOpen={(id) => {
           api.animeFor(id, user).then((r) => openDetail(r, 'tag')).catch(() => {})
         }} />
       )}
-      {detail && !(tag && tagOnTop) && (
-        <Details key={detail.mal_id} item={detail} user={user} surface={active} from={detailFrom}
-                 canRate={isOwn} onClose={() => setDetail(null)} onRated={onRated} />
-      )}
+      {details.map(({ item, from }, k) => (
+        <Details key={`${k}:${item.mal_id}`} item={item} user={user} surface={active} from={from}
+                 canRate={isOwn} onClose={closeDetails} onBack={k > 0 ? backInDetails : undefined}
+                 onRated={onRated} onStatus={onStatus} />
+      ))}
       {quiz && <Quiz onClose={() => setQuiz(false)} onRated={onRated} />}
       {together && <Together onClose={() => setTogether(false)} linkToken={linkToken}
                              onLinkDone={() => setLinkToken(null)} />}

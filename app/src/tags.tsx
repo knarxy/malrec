@@ -1,8 +1,9 @@
-// Clickable tags: a tag on a card or in "Why this?" opens the catalogue's
+// Clickable tags: a tag among a card's reasons opens the catalogue's
 // titles with it - the ones not on the list best predicted first, and the
 // list's own with their scores.
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react'
 import { api, type TagTitle, type TagTitles } from './api'
+import { Drawer } from './drawer'
 import { useI18n } from './i18n'
 
 export const OpenTag = createContext<((tag: string) => void) | null>(null)
@@ -58,31 +59,28 @@ export function TagPanel({ tag, user, onOpen, onClose }: {
   }, [tag, user])
 
   return (
-    <div className="drawer-bg" onClick={onClose}>
-      <div className="drawer" onClick={(e) => e.stopPropagation()}>
-        <button className="close" onClick={onClose}>{t('Close')}</button>
-        <h2>{t('tag.h', { tag: label(tag) })}</h2>
-        {data === undefined && <p className="surface-note">{t('Loading…')}</p>}
-        {data === null && <p className="surface-note">{t('tag.none')}</p>}
-        {data && (
-          <>
-            <h3 className="section-h">{t('tag.unlisted', { n: data.unlisted })}</h3>
-            {data.titles.length === 0 ? <p className="surface-note">{t('tag.none')}</p> : (
+    <Drawer label={t('tag.h', { tag: label(tag) })} onClose={onClose}>
+      <h2>{t('tag.h', { tag: label(tag) })}</h2>
+      {data === undefined && <p className="surface-note">{t('Loading…')}</p>}
+      {data === null && <p className="surface-note">{t('tag.none')}</p>}
+      {data && (
+        <>
+          <h3 className="section-h">{t('tag.unlisted', { n: data.unlisted })}</h3>
+          {data.titles.length === 0 ? <p className="surface-note">{t('tag.none')}</p> : (
+            <div className="results tag-results">
+              {data.titles.map((r) => <Row key={r.mal_id} r={r} onOpen={onOpen} own={false} />)}
+            </div>
+          )}
+          {data.yours_total > 0 && (
+            <>
+              <h3 className="section-h">{t('tag.yours', { n: data.yours_total })}</h3>
               <div className="results tag-results">
-                {data.titles.map((r) => <Row key={r.mal_id} r={r} onOpen={onOpen} own={false} />)}
+                {data.yours.map((r) => <Row key={r.mal_id} r={r} onOpen={onOpen} own />)}
               </div>
-            )}
-            {data.yours_total > 0 && (
-              <>
-                <h3 className="section-h">{t('tag.yours', { n: data.yours_total })}</h3>
-                <div className="results tag-results">
-                  {data.yours.map((r) => <Row key={r.mal_id} r={r} onOpen={onOpen} own />)}
-                </div>
-              </>
-            )}
-          </>
-        )}
-      </div>
-    </div>
+            </>
+          )}
+        </>
+      )}
+    </Drawer>
   )
 }

@@ -1,7 +1,7 @@
 """The end-to-end simulation's browser (`make sim-shots`): the app as a phone
 and as a desktop browser, Firefox headless through Selenium. Per viewport:
-the start page, each --search (its results, then the first hit's drawer: top,
-its "Why"/"Is it for you?" section and the blend with the shown score),
+the start page, each --search (its results, then the first hit's details: top,
+and with the arithmetic and similar titles unfolded),
 the first card's full reasoning, each --tab with its first card's, and with
 --filters the filter panel and its chips; screenshots to --out, each
 drawer's text printed.
@@ -50,23 +50,19 @@ def start(d, url: str) -> None:
 
 
 def drawer(d, out: Path, name: str) -> None:
-    """The open drawer: its top, then its first section, and its text."""
+    """The open details: their top, then the arithmetic and similar titles
+    unfolded, and their text."""
     WebDriverWait(d, 30).until(EC.presence_of_element_located((By.CSS_SELECTOR, ".drawer")))
-    WebDriverWait(d, 60).until(lambda d: d.find_elements(By.CSS_SELECTOR, ".whypanel"))
-    time.sleep(1.5)
+    WebDriverWait(d, 60).until(lambda d: visible(d, ".drawer .d-why, .drawer .surface-note"))
+    time.sleep(1)
     d.save_screenshot(str(out / f"{name}-drawer-top.png"))
-    heads = d.find_elements(By.CSS_SELECTOR, ".drawer h3.section-h")
-    if heads:
-        d.execute_script("arguments[0].scrollIntoView({block: 'start'})", heads[0])
-        time.sleep(0.6)
-        d.save_screenshot(str(out / f"{name}-drawer-why.png"))
-    weigh = d.find_elements(By.CSS_SELECTOR, ".drawer .whypanel .weigh")
-    if weigh:                                       # the blend and the shown score's line
-        d.execute_script("arguments[0].scrollIntoView({block: 'center'})", weigh[0])
-        time.sleep(0.6)
-        d.save_screenshot(str(out / f"{name}-drawer-weigh.png"))
+    for fold in visible(d, ".drawer .d-fold summary"):
+        d.execute_script("arguments[0].scrollIntoView({block: 'center'})", fold)
+        fold.click()
+        time.sleep(1)
+    d.save_screenshot(str(out / f"{name}-drawer-open.png"))
     print(f"{name}: {d.find_element(By.CSS_SELECTOR, '.drawer').text.replace(chr(10), ' | ')}\n")
-    d.find_element(By.CSS_SELECTOR, ".drawer .close").click()
+    visible(d, ".drawer-close button")[0].click()
     time.sleep(0.6)
 
 

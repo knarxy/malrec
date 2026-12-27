@@ -470,6 +470,27 @@ def test_calibration_is_monotonic_and_bounded(db, user_id):
     assert out.min() >= 1.0 and out.max() <= 10.0
 
 
+def test_up_nexts_panel_ends_on_the_cards_score(db, user_id):
+    """It left out the score for the part before, which counts for half, and
+    named order terms the tab is not sorted by (2026-12-27)."""
+    from types import SimpleNamespace
+
+    from malrec.api import explain
+    from malrec.surfaces import read_ranked
+
+    cards = read_ranked(user_id, "next_up", 5)
+    if not cards:
+        pytest.skip("nothing to continue")
+    v = SimpleNamespace(user_id=user_id, is_admin=False)
+    for it in cards:
+        out = explain(it["mal_id"], v, None, "next_up", True)
+        shown = (out.get("anchor") or out)["shown"]
+        assert shown == pytest.approx(it["predicted_score"], abs=0.15), it["title"]
+        assert "ranking" not in out
+    top = read_ranked(user_id, "safe_bets", 1)[0]
+    assert "ranking" in explain(top["mal_id"], v, None, "safe_bets", True)
+
+
 def test_the_breakdown_names_what_its_calibration_was_fitted_on(db, user_id):
     """The panel says whose ratings the shown score was corrected on: the
     user's own newest (a fit of their own) or population users with a list
@@ -486,6 +507,9 @@ def test_the_breakdown_names_what_its_calibration_was_fitted_on(db, user_id):
                     ORDER BY a.mal_id LIMIT 1""", (user_id,))
     b = model.breakdown(mid, on_list=False)
     assert b is not None
+    # the panel links the titles that vouch for it, so each needs its id
+    assert all(scalar("SELECT title FROM anime WHERE mal_id=%s", (x["mal_id"],)) == x["title"]
+               for x in b["because_you_liked"])
     fitted = model.metrics.get("calibration") or {}
     assert b["calibration"]["source"] == ("population" if "source" in fitted else "own")
     if model.list_calibration:

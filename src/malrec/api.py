@@ -29,13 +29,16 @@ from .model import cached_model, feature_importance, load_latest, warm
 from .rank import familiar_genres, relevance_bonus
 from .recsys.scorer import HybridScorer
 from .surfaces import (
+    RERANKED,
     SPECS,
     Filters,
     _Share,
     add_title_en,
     build_surface,
+    explain_anchor,
     mark_begun,
     mark_shared,
+    previous_part,
     read_ranked,
     shown_surfaces,
 )
@@ -168,10 +171,14 @@ def explain(mal_id: int, v: Approved, user: str | None = None, surface: str = "d
     from . import taste
     add_title_en(out["because_you_liked"])
     out["evidence"] = taste.evidence_for(uid, mal_id)
+    # the strongest thing a list can say about a sequel, and no attribute of it
+    previous = out["previous"] = previous_part(uid, mal_id)
+    if previous is not None:
+        previous["lift"] = round(previous["your_score"] - out["your_mean"], 2)
     # the placement only for a title on this tab's list: opened from search or
     # the tag panel it used to show another tab's terms (audit 2026-10-23, FE-2)
     cols = ("predicted, relevance_z, novelty, novelty_scale, personal_share, bonus,"
-            " pop_bonus, risk, learned, liked")
+            " pop_bonus, risk, learned, liked, reasons")
     cand = one(f"SELECT {cols} FROM rec_candidate"
                " WHERE user_id=%s AND mal_id=%s AND surface=%s",
                (uid, mal_id, surface)) if on_list else None
@@ -181,7 +188,11 @@ def explain(mal_id: int, v: Approved, user: str | None = None, surface: str = "d
         cand = one(f"SELECT {cols} FROM rec_candidate"
                    " WHERE user_id=%s AND surface=%s AND reasons @> %s::jsonb",
                    (uid, surface, json.dumps([{"kind": "starts_with", "mal_id": mal_id}])))
-    if cand is not None and surface in SPECS:
+    if cand is not None and surface == "next_up":
+        out["anchor"] = explain_anchor(out["shown"], previous, cand["reasons"], mal_id)
+    # the terms of the order, on the tabs that are sorted by them: Up Next has
+    # a learned order of its own, the others go by date or by the prediction
+    if cand is not None and surface in RERANKED:
         rel = float(relevance_bonus(_Share(cand["personal_share"]),
                                     np.array([cand["relevance_z"]]))[0])
         nov = (SPECS[surface].novelty * float(cand["novelty_scale"])
@@ -269,7 +280,7 @@ def anime_detail(mal_id: int, v: Approved, user: str | None = None) -> dict:
         """
         SELECT a.mal_id, a.title, a.title_en, a.media_type, a.num_episodes, a.status,
                a.season_year, a.season, a.start_date, a.mal_mean, a.mal_popularity,
-               a.mal_num_scoring_users, a.picture_medium, a.picture_large, a.synopsis,
+               a.mal_num_list_users, a.mal_num_scoring_users, a.picture_medium, a.picture_large, a.synopsis,
                a.mal_genres, a.mal_studios, a.source, a.rating,
                coalesce(f.franchise_id, a.mal_id) AS franchise_id,
                (SELECT array_agg(tag ORDER BY rank DESC)

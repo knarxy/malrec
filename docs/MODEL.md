@@ -319,18 +319,26 @@ accounts with both kinds.
 
 ## 6. In the app
 
-**"Why this?"** (`GET /explain/{mal_id}`) shows the whole derivation: both
+**"Why this?"** (`GET /explain/{mal_id}`) carries the whole derivation: both
 models and their weights, the calibration, what pushes the prediction up or
-down, the rated titles that vouch for it, and every term of the order. Its
-personal side comes from the user's own ratings of a genre, theme, studio, era
+down, the rated titles that vouch for it, and every term of the order on the
+tabs sorted by them. A title's details show at most four reasons, for and
+against, each marked as the user's own or the viewers', and the arithmetic
+from the two models to the score behind a click; its rows add up to it.
+
+The user's reasons come from their own ratings of a genre, theme, studio, era
 or length (`taste.evidence_for`), not from the model's largest terms, of which
 only 15 % were backed by those ratings: a line needs enough different series, a
 clear difference, and has to survive Benjamini-Hochberg over all tests of the
-list. The population's side names what moves it by 0.05 points or more; its two
-readings of the user's own ratings (kNN, matrix factorisation) are one line,
-viewers with the same taste like the title better, or less, than others do. It
-is read from what they come to on the median well-known title: their zero is
-not neutral, as the user's mean already holds the good titles they mostly watch.
+list. The viewers' reasons are what moves the population model by 0.05 points
+or more; its two readings of the user's own ratings (kNN, matrix factorisation)
+are one line, viewers with the same taste like the title better, or less, than
+others do. It is read from what they come to on the median well-known title:
+their zero is not neutral, as the user's mean already holds the good titles
+they mostly watch.
+
+A title that follows one the user has scored names that score first, and on Up
+Next the arithmetic has the step that counts it in (`surfaces.anchored`).
 
 **Profile** (`taste.py`): one card per question, each only with what the list
 supports; every series counts once. Labels a page should not announce about

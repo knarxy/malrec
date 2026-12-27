@@ -1,5 +1,4 @@
-// Written explanations and the likely-rating range shown on cards and in the
-// details drawer. Built only from the reasons the API attached (no free text
+// Written explanations and the likely-rating range shown on cards. Built only from the reasons the API attached (no free text
 // is generated), so every sentence is backed by the model or by the user's own
 // ratings (the "evidence" reason: what they clearly rate above their average).
 import { createContext, useContext, type ReactNode } from 'react'
@@ -8,7 +7,7 @@ import { useI18n } from './i18n'
 import { TagLink } from './tags'
 
 // Driver labels that describe general acclaim rather than this user's taste.
-const CONSENSUS = new Set([
+export const CONSENSUS = new Set([
   "loved by those who've seen it", 'highly rated on MyAnimeList', 'highly rated on AniList',
   'widely watched', 'a favourite for many people',
 ])
@@ -26,7 +25,7 @@ function joinList(xs: string[], lang: string): string {
 }
 
 /** Fill {a} / {b} placeholders with bold titles. */
-function withTitles(text: string, a: ReactNode, b?: ReactNode): ReactNode {
+export function withTitles(text: string, a: ReactNode, b?: ReactNode): ReactNode {
   return text.split(/(\{a\}|\{b\})/).map((part, k) =>
     part === '{a}' ? <b key={k}>{a}</b> : part === '{b}' ? <b key={k}>{b}</b> : part)
 }
@@ -34,13 +33,13 @@ function withTitles(text: string, a: ReactNode, b?: ReactNode): ReactNode {
 /** A title as the cards name it: in English where it has an English name. */
 export const nameOf = (x: { title: string; title_en?: string | null }) => x.title_en || x.title
 
-/** Opens a title's details by its id (App). */
-export const OpenTitle = createContext<((mal_id: number) => void) | null>(null)
+/** Opens a title's details by its id (App); `from` where that is not the tab. */
+export const OpenTitle = createContext<((mal_id: number, from?: string) => void) | null>(null)
 
 /** A title named in a sentence, as a link that opens its details here (its
  *  address is the page on MyAnimeList, for a new tab). A link rather than a
  *  button: a long title then breaks with the sentence around it. */
-function TitleLink({ of }: { of: { mal_id: number; title: string; title_en?: string | null } }) {
+export function TitleLink({ of }: { of: { mal_id: number; title: string; title_en?: string | null } }) {
   const open = useContext(OpenTitle)
   const { t } = useI18n()
   if (!open) return <>{nameOf(of)}</>
@@ -135,8 +134,8 @@ const DRIVER_SCALE = 1.05
  *  titles on your list it is tied to (with your score), and what speaks for
  *  it as up to three bars split into your list's signals and the
  *  community's. Titles with neither a link nor drivers fall back to the
- *  written sentences. Its tags are in the drawer: on the card they mostly
- *  repeated the bars and the genres (2026-12-05, a card was a phone screen). */
+ *  written sentences. No tags: they mostly repeated the bars and the genres
+ *  (2026-12-05, a card was a phone screen). */
 export function Reasons({ item }: { item: Recommendation }) {
   const { t, label } = useI18n()
   const reasons = item.reasons ?? []

@@ -102,6 +102,56 @@ def test_a_series_the_user_is_into_goes_on_instead_of_starting():
         execute("DELETE FROM app_user WHERE mal_username=%s", (name,))
 
 
+def test_the_panel_names_the_score_for_the_part_before():
+    """SNAFU Climax! read "your ratings lean against it" for someone with an
+    8 on the season before (2026-12-27)."""
+    from malrec.db import execute, scalar
+    from malrec.ingest.store import get_or_create_user
+    try:
+        scalar("SELECT 1")
+    except Exception as e:                      # noqa: BLE001
+        pytest.skip(f"database not reachable: {e}")
+    name, base = "malrec_t_previous", 1_900_000_100
+    uid = get_or_create_user(name)
+    try:
+        # 9 follows a film rated higher (1) and a season (2); 8 follows a part
+        # without a score (3); 7 is a side story of 2
+        for k, media, status, score in ((1, "ova", "completed", 10), (2, "tv", "dropped", 8),
+                                        (3, "tv", "completed", 0)):
+            execute("INSERT INTO anime (mal_id, title, title_en, media_type) VALUES (%s, %s, %s, %s)",
+                    (base + k, f"Part {k}", f"The Part {k}", media))
+            execute("INSERT INTO list_entry (user_id, mal_id, status, score) VALUES (%s, %s, %s, %s)",
+                    (uid, base + k, status, score))
+        for src, dst, kind in ((1, 9, "sequel"), (2, 9, "sequel"), (3, 8, "sequel"),
+                               (2, 7, "side_story")):
+            execute("INSERT INTO relation (src, dst, relation_type, provider)"
+                    " VALUES (%s, %s, %s, 'mal')", (base + src, base + dst, kind))
+        part = {"mal_id": base + 2, "title": "Part 2", "title_en": "The Part 2", "your_score": 8}
+        assert surfaces.previous_part(uid, base + 9) == {**part, "relation": "sequel"}
+        assert surfaces.previous_part(uid, base + 7) == {**part, "relation": "side_story"}
+        assert surfaces.previous_part(uid, base + 8) is None
+    finally:
+        execute("DELETE FROM relation WHERE src BETWEEN %s AND %s", (base, base + 99))
+        execute("DELETE FROM anime WHERE mal_id BETWEEN %s AND %s", (base, base + 99))
+        execute("DELETE FROM app_user WHERE mal_username=%s", (name,))
+
+
+def test_the_panel_ends_on_the_score_up_next_shows(monkeypatch):
+    """Up Next counts the score for the part before in for half; the panel
+    stopped at the model's 7.57 under a card that said 7.7."""
+    monkeypatch.setattr(surfaces, "sequel_deltas",
+                        lambda: {"pairs": {(23847, 39547): (-20.0, 80)}, "global": 0.0})
+    part = {"mal_id": 23847, "title": "Season 2", "your_score": 8}
+    card = [{"kind": "continues", "title": "Season 2", "your_score": 8}]
+    step = surfaces.explain_anchor(7.57, part, card, 39547)
+    assert step == {"delta": -0.2, "shown": pytest.approx(0.5 * 7.57 + 0.5 * 7.8, abs=0.01)}
+    # no such step on the card: finished without a score, or after another part
+    assert surfaces.explain_anchor(7.57, part, [{**card[0], "your_score": 0}], 39547) is None
+    assert surfaces.explain_anchor(7.57, part, [{**card[0], "title": "Film"}], 39547) is None
+    assert surfaces.explain_anchor(7.57, None, card, 39547) is None
+    assert surfaces.explain_anchor(7.57, part, None, 39547) is None
+
+
 def test_reasons_name_titles_in_english_as_the_cards_do(monkeypatch):
     calls = []
     monkeypatch.setattr(surfaces, "query", lambda sql, p=None: calls.append(sql) or [

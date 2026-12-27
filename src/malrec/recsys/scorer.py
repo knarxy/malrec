@@ -484,8 +484,8 @@ class HybridScorer:
         p = self.personal
         if p is not None and lam > 0:
             personal = float(p._predict_known(rows)[0])
-        liked = [{"title": self._titles.get(rid, str(rid)), "your_score": self._scores.get(rid),
-                  "weight": round(float(w), 3)}
+        liked = [{"mal_id": int(rid), "title": self._titles.get(rid, str(rid)),
+                  "your_score": self._scores.get(rid), "weight": round(float(w), 3)}
                  for rid, w in knn_contributors(um.fold, mal_id, top=5)
                  if self._scores.get(rid) is not None]
         a, b = (self.list_calibration if on_list and self.list_calibration

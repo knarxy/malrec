@@ -1,11 +1,9 @@
-import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
-  api, ApiError, type Breakdown, type Evidence, type Filters,
-  type Reason, type Recommendation, type SearchHit, type SimilarHit,
+  api, ApiError, type Filters, type Recommendation, type SearchHit,
 } from './api'
-import { Likely, nameOf, POPULARITY, Reasons, startsWith, Why } from './explain'
+import { Reasons } from './explain'
 import { useI18n } from './i18n'
-import { TagLink } from './tags'
 import { effectiveTheme, setTheme, type Theme } from './theme'
 import { track, whenSeen } from './usage'
 
@@ -14,7 +12,7 @@ const SEASONS: Record<string, [string, string]> = {
   summer: ['Summer', 'Sommer'], fall: ['Fall', 'Herbst'],
 }
 
-function useSeason() {
+export function useSeason() {
   const { lang } = useI18n()
   return (r: Recommendation): string | null => {
     if (!r.season_year) return null
@@ -23,7 +21,7 @@ function useSeason() {
   }
 }
 
-function unaired(r: Recommendation): boolean {
+export function unaired(r: Recommendation): boolean {
   return (r.reasons ?? []).some((x) => x.kind === 'coming')
     || (r as unknown as { status?: string }).status === 'not_yet_aired'
 }
@@ -73,7 +71,7 @@ export function RateControl({
 }
 
 /** 2,2 Mio. / 615 Tsd. (en: 2.2M / 615K) */
-function compact(n: number, lang: string): string {
+export function compact(n: number, lang: string): string {
   const de = lang === 'de'
   const fmt = (x: number, d: number) => x.toLocaleString(de ? 'de-DE' : 'en-GB', { maximumFractionDigits: d })
   if (n >= 1e6) return de ? `${fmt(n / 1e6, 1)} Mio.` : `${fmt(n / 1e6, 1)}M`
@@ -82,7 +80,7 @@ function compact(n: number, lang: string): string {
 }
 
 export function Card({
-  item, surface, user, onOpen, canQueue, onRated,
+  item, surface, user, onOpen, canQueue, onRated, onStatus,
 }: {
   item: Recommendation
   surface: string
@@ -92,6 +90,8 @@ export function Card({
       every action on the card (plan, rate, Not for me) needs it */
   canQueue: boolean
   onRated: (mal_id: number) => void
+  /** its list status or score changed: its details show the same */
+  onStatus: (mal_id: number, status: string | null, score: number) => void
 }) {
   const { t, label, lang } = useI18n()
   const season = useSeason()
@@ -101,6 +101,12 @@ export function Card({
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState<string | null>(null)
   const ref = useRef<HTMLElement>(null)
+
+  // changed in its details
+  useEffect(() => {
+    setListStatus(item.list_status ?? null)
+    setScore(item.list_score ?? 0)
+  }, [item.list_status, item.list_score])
 
   // a card counts as seen after a second at least half on screen (own lists only)
   useEffect(() => {
@@ -132,6 +138,7 @@ export function Card({
         ? await api.unqueue(item.mal_id, surface)
         : await api.queue(item.mal_id, surface)
       setListStatus(r.list_status)
+      onStatus(item.mal_id, r.list_status, score)
     } catch (e) {
       setMessage(e instanceof ApiError ? e.message : t('Could not reach MyAnimeList.'))
     } finally {
@@ -204,7 +211,9 @@ export function Card({
         {canQueue && !unaired(item) && (
           <RateControl
             item={{ ...item, list_score: score }}
-            onRated={(s, st) => { setScore(s); setListStatus(st); onRated(item.mal_id) }}
+            onRated={(s, st) => {
+              setScore(s); setListStatus(st); onStatus(item.mal_id, st, s); onRated(item.mal_id)
+            }}
           />
         )}
         {/* feedback always goes to the signed-in account, so an admin
@@ -220,10 +229,10 @@ export function Card({
   )
 }
 
-/** A few grey lines where text is about to appear: the drawer's breakdown
- *  and similar titles load after it opens, and a block the size of what
+/** A few grey lines where text is about to appear: a title's reasons and
+ *  similar titles load after its details open, and a block the size of what
  *  comes keeps the page from jumping when it does. */
-function LineSkeleton({ n, label }: { n: number; label: string }) {
+export function LineSkeleton({ n, label }: { n: number; label: string }) {
   return (
     <div className="line-skel" role="status" aria-label={label}>
       {Array.from({ length: n }, (_, i) => <span key={i} style={{ width: `${92 - (i * 17) % 40}%` }} />)}
@@ -237,10 +246,6 @@ export function Skeletons({ n = 8 }: { n?: number }) {
       {Array.from({ length: n }, (_, i) => <div className="skeleton" key={i} />)}
     </div>
   )
-}
-
-function Signed({ v }: { v: number }) {
-  return <span className={v >= 0 ? 'pos' : 'neg'}>{v >= 0 ? '+' : '−'}{Math.abs(v).toFixed(2)}</span>
 }
 
 /** Light/dark switch. Before the first click the page follows the system. */
@@ -282,390 +287,6 @@ export function BrandMark({ size = 30 }: { size?: number }) {
       <rect width="64" height="64" rx="10" fill="var(--accent)" />
       <path d="M17 46V24.5h6.2l.4 3.1c1.6-2.4 4-3.6 6.9-3.6 3 0 5.1 1.3 6.2 3.8 1.7-2.5 4.2-3.8 7.4-3.8 4.6 0 7 2.9 7 8.4V46h-6.6V33.3c0-2.6-1-3.9-3.1-3.9-2.2 0-3.6 1.5-3.6 4.3V46h-6.6V33.3c0-2.6-1-3.9-3.1-3.9-2.2 0-3.6 1.5-3.6 4.3V46z" fill="var(--on-accent)" />
     </svg>
-  )
-}
-
-function Arrow({ up }: { up: boolean }) {
-  return (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke={up ? 'var(--good)' : 'var(--warn)'}
-         strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d={up ? 'M12 19V5M6 11l6-6 6 6' : 'M12 5v14M6 13l6 6 6-6'} />
-    </svg>
-  )
-}
-
-type Side = { up: { label: string }[]; down: { label: string }[] }
-
-
-function VoiceReasons({ side, extra }: { side: Side | null | undefined; extra?: ReactNode }) {
-  const { label } = useI18n()
-  const up = side?.up.filter((d) => !POPULARITY.has(d.label)) ?? []
-  const down = side?.down.filter((d) => !POPULARITY.has(d.label)) ?? []
-  return (
-    <ul>
-      {up.slice(0, 3).map((d) => (
-        <li key={`u${d.label}`}><span className="sgn-up">+</span><span>{label(d.label)}</span></li>
-      ))}
-      {extra}
-      {down.slice(0, 2).map((d) => (
-        <li key={`d${d.label}`}><span className="sgn-down">−</span><span>{label(d.label)}</span></li>
-      ))}
-    </ul>
-  )
-}
-
-/** The personal voice: what the user's own ratings clearly say about the
- *  title's attributes, pros first, each with how many series back it. */
-function EvidenceLines({ items }: { items: Evidence[] }) {
-  const { t, label, lang } = useI18n()
-  if (!items.length) return <p className="ev-none">{t('why2.ev_none')}</p>
-  const num = (x: number) => Math.abs(x).toLocaleString(lang === 'de' ? 'de-DE' : 'en-GB',
-    { minimumFractionDigits: 1, maximumFractionDigits: 1 })
-  const sorted = [...items.filter((e) => e.lift > 0), ...items.filter((e) => e.lift <= 0)]
-  return (
-    <ul>
-      {sorted.map((e) => {
-        const up = e.lift > 0
-        return (
-          <li key={`${e.kind}:${e.name}`}>
-            <span className={up ? 'sgn-up' : 'sgn-down'}>{up ? '+' : '−'}</span>
-            <span>
-              {e.kind === 'theme' ? <TagLink tag={e.name}>{label(e.label)}</TagLink> : label(e.label)}{' '}
-              <b className={up ? 'sgn-up' : 'sgn-down'}>{up ? '+' : '−'}{num(e.lift)}</b>
-              <span className="ev-n">{t('why2.ev_series', { n: e.series })}</span>
-            </span>
-          </li>
-        )
-      })}
-    </ul>
-  )
-}
-
-/** "Why this?" as two voices: what your preferences say, what viewers with
- *  your taste say, how the two are weighed into the shown score, and what
- *  moves the title within its list. */
-function WhyPanel({ user, mal_id, surface, rank, rated }: {
-  user: string; mal_id: number; surface: string; rank: number
-  rated: number | null           // the user's own score for the title, if any
-}) {
-  const { t } = useI18n()
-  const [b, setB] = useState<Breakdown | null | undefined>(undefined)
-  const onList = rank > 0
-  // opened from search, a tag or similar titles: the user looked it up, nothing
-  // recommended it - the panel answers "is it for me?" instead of "why this?"
-  const browsed = !onList
-
-  useEffect(() => {
-    let alive = true
-    setB(undefined)
-    // rank 0 = opened from search, where the general calibration applies
-    api.explain(user, mal_id, surface, onList)
-      .then((r) => alive && setB(r)).catch(() => alive && setB(null))
-    return () => { alive = false }
-  }, [user, mal_id, surface, onList])
-
-  if (b === undefined) return <LineSkeleton n={5} label={t('Loading…')} />
-  if (b === null) return <p className="surface-note">{t('why.none')}</p>
-  const p = b.personal !== null ? Math.round(b.personal_share * 100) : 0
-  const liked = b.because_you_liked.filter((l) => l.your_score > b.your_mean).slice(0, 2)
-  const evidence = b.evidence ?? []
-  // recommended although everything the ratings clearly say is against it
-  const against = evidence.length > 0 && evidence.every((e) => e.lift < 0)
-  const trim = b.shown - b.raw
-  const r = b.ranking
-  const adjustments = r ? [
-    { key: 'relevance', v: r.relevance_bonus },
-    { key: 'novelty', v: r.novelty_bonus },
-    { key: 'memory', v: r.memory_bonus ?? 0 },
-    { key: 'learned', v: r.learned_bonus ?? 0 },
-    { key: 'liked', v: r.liked_bonus ?? 0 },
-    { key: 'popularity', v: r.popularity_bonus ?? 0 },
-    { key: 'passed', v: r.passed_over ?? 0 },
-    ...(r.risk_parts
-      ? Object.entries(r.risk_parts).map(([k, v]) => ({ key: `risk_${k}`, v }))
-      : [{ key: 'risk', v: r.risk_penalty ?? 0 }]),
-  ].filter((a) => Math.abs(a.v) >= 0.005).sort((x, y) => Math.abs(y.v) - Math.abs(x.v)) : []
-
-  const fans = liked.length > 0 && (
-    <li key="fans"><span className="sgn-up">+</span>
-      <span>{t('why2.fans')}{' '}
-        {liked.map((l, k) => (
-          <span key={l.title}><b>{nameOf(l)}</b> ({l.your_score}){k < liked.length - 1 ? ` ${t('and')} ` : ''}</span>
-        ))}
-      </span>
-    </li>
-  )
-
-  // a looked-up title the user has not rated: where the estimate sits against
-  // their own average (a rated one shows its score and the estimate above)
-  const lead = b.shown - b.your_mean
-  const verdict = t(lead >= 1 ? 'why2.v_up2' : lead >= 0.4 ? 'why2.v_up' : lead <= -1 ? 'why2.v_down2'
-      : lead <= -0.4 ? 'why2.v_down' : 'why2.v_even', { p: b.shown.toFixed(1), m: b.your_mean.toFixed(2) })
-
-  return (
-    <div className="whypanel">
-      {browsed && !rated && <p className="verdict">{verdict}</p>}
-      <div className={`voices${b.personal === null ? ' single' : ''}`}>
-        {b.personal !== null && (
-          <div className="voice you">
-            <div className="who-says">{t('why2.you')}</div>
-            <div className="num">{b.personal.toFixed(2)}</div>
-            <EvidenceLines items={evidence} />
-          </div>
-        )}
-        <div className="voice them">
-          <div className="who-says">{t('why2.them')}</div>
-          <div className="num">{b.population.toFixed(2)}</div>
-          <VoiceReasons side={b.sides?.population} extra={fans} />
-        </div>
-      </div>
-      {b.personal !== null && against && (
-        <p className="ev-against">
-          {t(!browsed ? 'why2.ev_against'
-            : b.population > b.personal ? 'why2.ev_against_browse' : 'why2.ev_against_only')}
-        </p>
-      )}
-      {b.personal !== null && evidence.length > 0 && <p className="ev-note">{t('why2.ev_note')}</p>}
-
-      <div className="weigh">
-        {b.personal !== null ? (
-          <>
-            <div className="weigh-bar">
-              <div className="you" style={{ width: `${p}%` }} />
-              <div className="them" style={{ width: `${100 - p}%` }} />
-            </div>
-            <div className="weigh-legend">
-              <span>{t('why2.w_you', { p })}</span><span>{t('why2.w_them', { q: 100 - p })}</span>
-            </div>
-            <p>{t('why2.mixed')} <b>{b.raw.toFixed(2)}</b>.{' '}
-              {t(b.share_measured ? 'why2.share_tested' : 'why2.share_size')}</p>
-          </>
-        ) : (
-          <p>{t('why2.only_them')}</p>
-        )}
-        {/* the calibration line read at this estimate: how far estimates like
-            it were off on the ratings it was fitted on (the user's newest, or
-            population users' with a list this long) */}
-        <p>
-          {Math.abs(trim) < 0.05 ? (
-            <>
-              {t('why2.kept')} <b>{b.shown.toFixed(2)}</b>{' '}
-              <span style={{ color: 'var(--muted)' }}>({t('why2.mean', { m: b.your_mean.toFixed(2) })})</span>
-            </>
-          ) : (
-            <>
-              {t(`why2.trim${b.calibration.source === 'population' ? '_pop' : ''}_${trim < 0 ? 'down' : 'up'}`,
-                { d: Math.abs(trim).toFixed(2) })}{' '}
-              <b>{b.shown.toFixed(2)}</b>.
-            </>
-          )}
-        </p>
-      </div>
-
-      {onList && r && adjustments.length > 0 && (
-        <>
-          <h3 className="section-h">
-            {t('why2.place', { n: rank, s: t(`tab.${surface}`) })}
-          </h3>
-          <p className="why-text" style={{ margin: '0 0 8px', color: 'var(--muted)', fontSize: 13 }}>
-            {t('why2.place_sub')}
-          </p>
-          {adjustments.map((a) => (
-            <div className="adj" key={a.key}>
-              <Arrow up={a.v >= 0} />
-              <span>{a.key.startsWith('risk_') ? t(`why2.${a.key}`)
-                : t(`why2.${a.key}_${a.v >= 0 ? 'up' : 'down'}`)}</span>
-              <b className={a.v >= 0 ? 'pos' : 'neg'}>{a.v >= 0 ? '+' : '−'}{Math.abs(a.v).toFixed(2)}</b>
-            </div>
-          ))}
-          {r.order_score !== undefined && (
-            <div className="adj total">
-              <span />
-              <span>{t('why2.order', { p: (r.predicted ?? b.shown).toFixed(2) })}</span>
-              <b>{r.order_score.toFixed(2)}</b>
-            </div>
-          )}
-        </>
-      )}
-
-      <details className="tech">
-        <summary>{t('why2.tech')}</summary>
-        <p>
-          {t('why.population')}: {b.population.toFixed(2)}
-          {b.personal !== null && <> · {t('why.personal')}: {b.personal.toFixed(2)} · {t('why.weights', { p, q: 100 - p })}</>}
-          <br />
-          {t('why.calibration')}: {b.calibration.slope.toFixed(2)} × {b.raw.toFixed(2)}
-          {b.calibration.intercept >= 0 ? ' + ' : ' − '}{Math.abs(b.calibration.intercept).toFixed(2)} = {b.shown.toFixed(2)}
-          {r && <><br />{t('why.relevance')}: {r.relevance_z >= 0 ? '+' : ''}{r.relevance_z.toFixed(1)} σ → <Signed v={r.relevance_bonus} /></>}
-        </p>
-      </details>
-    </div>
-  )
-}
-
-/** Slide-over with the full synopsis, the "why", and tag-space neighbours. */
-export function Details({
-  item, user, surface, from, canRate, onClose, onRated,
-}: {
-  item: Recommendation
-  user: string
-  surface: string
-  /** 'search' or 'tag' when opened from there, else the tab's card */
-  from?: string
-  canRate: boolean
-  onClose: () => void
-  onRated: (mal_id: number) => void
-}) {
-  const { t, label } = useI18n()
-  const tags = item.reasons?.find(
-    (r): r is Extract<Reason, { kind: 'tags' }> => r.kind === 'tags')?.tags ?? []
-  const [similar, setSimilar] = useState<SimilarHit[] | null>(null)
-  const [score, setScore] = useState(item.list_score ?? 0)
-  const [listStatus, setListStatus] = useState<string | null>(item.list_status ?? null)
-  const [busy, setBusy] = useState(false)
-  const [msg, setMsg] = useState<string | null>(null)
-
-  useEffect(() => {
-    let alive = true
-    api.similar(item.mal_id).then((s) => alive && setSimilar(s)).catch(() => {})
-    return () => { alive = false }
-  }, [item.mal_id])
-
-  const predicted = Number.isFinite(item.predicted_score) && !unaired(item) ? item.predicted_score : null
-  const rated = score > 0 ? score : null
-  // opened from search, a tag or similar titles rather than from a tab
-  const browsed = !(item.rank > 0)
-  const planned = listStatus === 'plan_to_watch'
-  // a looked-up title can be planned here as on a card (a tab's card keeps
-  // its own button, so the drawer opened from it does not repeat it); what
-  // is on the list otherwise is not ours to touch
-  const canPlan = canRate && browsed && (!listStatus || planned)
-
-  async function toggleQueue() {
-    setBusy(true)
-    setMsg(null)
-    try {
-      const r = planned ? await api.unqueue(item.mal_id, from ?? surface)
-        : await api.queue(item.mal_id, from ?? surface)
-      setListStatus(r.list_status)
-    } catch (e) {
-      setMsg(e instanceof ApiError ? e.message : t('Could not reach MyAnimeList.'))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  return (
-    <div className="drawer-bg" onClick={onClose}>
-      <div className="drawer" onClick={(e) => e.stopPropagation()}>
-        <button className="close" onClick={onClose}>{t('Close')}</button>
-        <h2>{item.title_en || item.title}</h2>
-        {item.title_en && item.title !== item.title_en && (
-          <p className="surface-note" style={{ margin: '2px 0 0' }}>{item.title}</p>
-        )}
-
-        <div className="drawer-hero">
-          <div className="hero-score">{rated ?? (predicted === null ? '—' : predicted.toFixed(1))}</div>
-          <div>
-            <div className="k">{rated ? t('hero.your_rating') : t('Predicted for you')}</div>
-            {rated
-              ? predicted !== null && <div className="likely">{t('hero.predicted', { p: predicted.toFixed(1) })}</div>
-              : !unaired(item) && <Likely item={item} />}
-            {!rated && browsed && listStatus && !canPlan && (
-              <div className="likely">{t('hero.on_list', { s: t(`status.${listStatus}`) })}</div>
-            )}
-          </div>
-        </div>
-
-        <div className="stat-grid">
-          <div className="stat">
-            <div className="k">{t('MAL community')}</div>
-            <div className="v">{item.mal_mean?.toFixed(2) ?? '—'}</div>
-          </div>
-          <div className="stat">
-            <div className="k">{t('Popularity rank')}</div>
-            <div className="v">#{item.mal_popularity ?? '—'}</div>
-          </div>
-          <div className="stat">
-            <div className="k">{t('Format')}</div>
-            <div className="v">
-              {item.media_type === 'movie' ? t('Film')
-                : `${item.media_type?.toUpperCase() ?? '—'}${item.num_episodes
-                  ? ` · ${item.num_episodes} ${t('ep')}` : ''}`}
-            </div>
-          </div>
-        </div>
-
-        {canRate && (canPlan || !unaired(item)) && (
-          <div className="drawer-actions">
-            {canPlan && (
-              <button className={planned ? 'planned' : 'primary'} onClick={toggleQueue} disabled={busy}
-                      title={planned ? t('queue.remove') : t('queue.add')}>
-                {busy ? '…' : planned ? t('✓ Planned') : t('+ Plan to watch')}
-              </button>
-            )}
-            {!unaired(item) && (
-              <RateControl item={{ ...item, list_score: score }}
-                           onRated={(s, st) => { setScore(s); setListStatus(st); onRated(item.mal_id) }} />
-            )}
-          </div>
-        )}
-        {msg && <div className="card-msg drawer-msg">{msg}</div>}
-
-        <Why reasons={item.reasons ?? []} />
-
-        <h3 className="section-h">{t(!browsed ? 'Why this?' : rated ? 'why.h_rated' : 'why.h_browse')}</h3>
-        {/* a later season scored as where the series starts: its breakdown */}
-        <WhyPanel user={user} mal_id={startsWith(item.reasons)?.mal_id ?? item.mal_id} surface={surface}
-                  rank={item.rank} rated={rated} />
-
-        {item.synopsis && (
-          <>
-            <h3 className="section-h">{t('Story')}</h3>
-            <p style={{ fontSize: 13.5, color: 'var(--muted)', margin: 0, lineHeight: 1.65 }}>
-              {item.synopsis.slice(0, 700)}{item.synopsis.length > 700 ? '…' : ''}
-            </p>
-          </>
-        )}
-
-        <div className="chips" style={{ marginTop: 14 }}>
-          {item.mal_genres?.map((g) => <span className="chip" key={g}>{label(g)}</span>)}
-        </div>
-        {/* the title's matching tags: on the card until 2026-12-05, where
-            they mostly repeated its bars and genres */}
-        {tags.length > 0 && (
-          <div className="r-tags drawer-tags">
-            {tags.map((g) => <TagLink tag={g} className="tag" key={g} />)}
-          </div>
-        )}
-
-        <h3 className="section-h">{t('Similar in tag space')}</h3>
-        {similar === null ? (
-          <LineSkeleton n={4} label={t('Loading…')} />
-        ) : (
-          <div className="results" style={{ position: 'static', marginTop: 8 }}>
-            {similar.map((s) => (
-              <button key={s.mal_id} style={{ cursor: 'default' }}>
-                {s.picture_medium && <img src={s.picture_medium} alt="" />}
-                <span>
-                  <span className="t">{nameOf(s)}</span><br />
-                  <span className="s">
-                    {t('{p}% match', { p: (s.similarity * 100).toFixed(0) })}
-                    {s.mal_mean ? ` · ★ ${s.mal_mean.toFixed(2)}` : ''}
-                  </span>
-                </span>
-              </button>
-            ))}
-          </div>
-        )}
-
-        <p style={{ marginTop: 20 }}>
-          <a href={`https://myanimelist.net/anime/${item.mal_id}`} target="_blank" rel="noreferrer">
-            {t('Open on MyAnimeList ↗')}
-          </a>
-        </p>
-      </div>
-    </div>
   )
 }
 

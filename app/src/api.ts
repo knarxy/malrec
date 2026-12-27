@@ -183,10 +183,17 @@ export interface Breakdown {
   raw: number
   calibration: { slope: number; intercept: number; source?: 'own' | 'population' }
   shown: number
-  because_you_liked: { title: string; title_en?: string | null; your_score: number; weight: number }[]
+  because_you_liked: { mal_id: number; title: string; title_en?: string | null; your_score: number; weight: number }[]
   /** what the user's own ratings clearly say about the title's attributes
       (lift = series-level mean minus their own), best evidenced first */
   evidence?: Evidence[]
+  /** the part before it, if the user has scored it (lift = score minus their mean) */
+  previous?: {
+    mal_id: number; title: string; title_en: string | null; your_score: number; lift: number
+    relation: 'sequel' | 'side_story'
+  } | null
+  /** Up Next: that score counted in for half, plus how raters of both move (delta) */
+  anchor?: { delta: number; shown: number } | null
   /** each side's own reasons, in that side's points */
   sides?: {
     population: { up: { label: string; value: number }[]; down: { label: string; value: number }[] }
@@ -542,7 +549,7 @@ export const api = {
 
   search: (q: string) => req<SearchHit[]>(`/search?q=${encodeURIComponent(q)}&limit=12`),
 
-  similar: (mal_id: number) => req<SimilarHit[]>(`/similar/${mal_id}?limit=10`),
+  similar: (mal_id: number) => req<SimilarHit[]>(`/similar/${mal_id}?limit=5`),
 }
 
 export { ApiError }

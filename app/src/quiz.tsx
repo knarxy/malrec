@@ -3,6 +3,7 @@
 // app; "haven't seen it" and "skip" just move on and are not asked again.
 import { useCallback, useEffect, useState } from 'react'
 import { api, ApiError, type QuizCard } from './api'
+import { Drawer } from './drawer'
 import { useI18n } from './i18n'
 
 const GOAL = 15
@@ -51,45 +52,43 @@ export function Quiz({ onClose, onRated }: { onClose: () => void; onRated: () =>
 
   const card = cards?.[0]
   return (
-    <div className="drawer-bg" onClick={onClose}>
-      <div className="drawer quiz" onClick={(e) => e.stopPropagation()}>
-        <button className="close" onClick={onClose}>{rated >= GOAL ? t('Done') : t('Close')}</button>
-        <h2>{t('quiz.title')}</h2>
-        <p className="surface-note">{t('quiz.sub')}</p>
-        <div className="progress"><div style={{ width: `${Math.min(100, (rated / GOAL) * 100)}%` }} /></div>
-        <p className="surface-note">{t('quiz.progress', { n: rated, goal: GOAL })}</p>
-        {error && <div className="error">{error}</div>}
-        {cards === null && <p className="surface-note">{t('Loading…')}</p>}
-        {cards !== null && !card && <p className="empty">{t('quiz.empty')}</p>}
-        {card && (
-          <div className="quiz-card">
-            {(card.picture_large || card.picture_medium) && (
-              <img src={card.picture_large ?? card.picture_medium!} alt={card.title} />
-            )}
-            <div>
-              <h3>{card.title_en || card.title}</h3>
-              <div className="meta">
-                {card.season_year && <span>{card.season_year}</span>}
-                {card.media_type && <span>{card.media_type.toUpperCase()}</span>}
-                {card.num_episodes && <span>{card.num_episodes} {t('ep')}</span>}
-              </div>
-              <div className="chips">
-                {(card.mal_genres ?? []).slice(0, 4).map((g) => <span className="chip" key={g}>{label(g)}</span>)}
-              </div>
-              <p className="surface-note">{t('quiz.q')}</p>
-              <div className="scores">
-                {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((v) => (
-                  <button key={v} disabled={busy} onClick={() => answer(v)}>{v}</button>
-                ))}
-              </div>
-              <div className="card-actions">
-                <button disabled={busy} onClick={() => answer('unseen')}>{t('quiz.unseen')}</button>
-                <button disabled={busy} onClick={() => answer('skip')}>{t('quiz.skip')}</button>
-              </div>
+    <Drawer label={t('quiz.title')} className="quiz" onClose={onClose}
+            closeText={rated >= GOAL ? t('Done') : undefined}>
+      <h2>{t('quiz.title')}</h2>
+      <p className="surface-note">{t('quiz.sub')}</p>
+      <div className="progress"><div style={{ width: `${Math.min(100, (rated / GOAL) * 100)}%` }} /></div>
+      <p className="surface-note">{t('quiz.progress', { n: rated, goal: GOAL })}</p>
+      {error && <div className="error">{error}</div>}
+      {cards === null && <p className="surface-note">{t('Loading…')}</p>}
+      {cards !== null && !card && <p className="empty">{t('quiz.empty')}</p>}
+      {card && (
+        <div className="quiz-card">
+          {(card.picture_large || card.picture_medium) && (
+            <img src={card.picture_large ?? card.picture_medium!} alt={card.title} />
+          )}
+          <div>
+            <h3>{card.title_en || card.title}</h3>
+            <div className="meta">
+              {card.season_year && <span>{card.season_year}</span>}
+              {card.media_type && <span>{card.media_type.toUpperCase()}</span>}
+              {card.num_episodes && <span>{card.num_episodes} {t('ep')}</span>}
+            </div>
+            <div className="chips">
+              {(card.mal_genres ?? []).slice(0, 4).map((g) => <span className="chip" key={g}>{label(g)}</span>)}
+            </div>
+            <p className="surface-note">{t('quiz.q')}</p>
+            <div className="scores">
+              {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((v) => (
+                <button key={v} disabled={busy} onClick={() => answer(v)}>{v}</button>
+              ))}
+            </div>
+            <div className="card-actions">
+              <button disabled={busy} onClick={() => answer('unseen')}>{t('quiz.unseen')}</button>
+              <button disabled={busy} onClick={() => answer('skip')}>{t('quiz.skip')}</button>
             </div>
           </div>
-        )}
-      </div>
-    </div>
+        </div>
+      )}
+    </Drawer>
   )
 }

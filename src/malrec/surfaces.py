@@ -220,10 +220,10 @@ def _continuations(user_id: int, model: Model, limit: int,
             # half the model, half "your score for the previous season plus how
             # raters of both typically move" (experiments/exp_sequel.py: RMSE
             # 1.187 -> 1.052, rho .749 -> .800 on 3,000 held-out sequels)
-            anchor = float(src["after_score"]) + sequel_delta(deltas, src["after_id"], c.mal_id)
-            c.predicted = 0.5 * c.predicted + 0.5 * anchor
+            delta = sequel_delta(deltas, src["after_id"], c.mal_id)
+            c.predicted = anchored(c.predicted, src["after_score"], delta)
             if c.shown is not None:
-                c.shown = 0.5 * c.shown + 0.5 * anchor
+                c.shown = anchored(c.shown, src["after_score"], delta)
         c.final = c.predicted
         c.reasons = [{"kind": "continues", "title": src.get("after_title"),
                       "your_score": src.get("after_score")}]
@@ -329,6 +329,47 @@ def sequel_delta(deltas: dict, prequel: int, sequel: int) -> float:
     global mean delta by SEQUEL_SHRINK pseudo-pairs."""
     total, n = deltas["pairs"].get((prequel, sequel), (0.0, 0))
     return (total + SEQUEL_SHRINK * deltas["global"]) / (n + SEQUEL_SHRINK)
+
+
+def anchored(prediction: float, score: float, delta: float) -> float:
+    """Up Next's prediction: half the model's, half the user's score for the
+    part before plus how raters of both typically move."""
+    return 0.5 * prediction + 0.5 * (float(score) + delta)
+
+
+# the part before a title that the user has scored, whatever its status: a
+# sequel's before a side story's parent, then the one Up Next would anchor on
+PREVIOUS_SQL = """
+    SELECT prev.mal_id, prev.title, prev.title_en, le.score AS your_score,
+           r.relation_type AS relation
+      FROM relation r
+      JOIN list_entry le ON le.mal_id = r.src AND le.user_id = %s AND le.score > 0
+      JOIN anime prev ON prev.mal_id = r.src
+     WHERE r.dst = %s AND r.relation_type IN ('sequel', 'side_story')
+     ORDER BY r.relation_type = 'sequel' DESC, format_class(prev.media_type) = 'main' DESC,
+              le.score DESC, prev.mal_id
+     LIMIT 1
+"""
+
+
+def previous_part(user_id: int, mal_id: int) -> dict | None:
+    """What the user gave the part before, for "Why this?"."""
+    rows = query(PREVIOUS_SQL, (user_id, mal_id))
+    return rows[0] if rows else None
+
+
+def explain_anchor(shown: float, previous: dict | None, reasons: list[dict] | None,
+                   mal_id: int) -> dict | None:
+    """The step from the model's shown score to an Up Next card's, or None
+    where the card has none: only the part it says it continues counts, and
+    only with a score."""
+    cont = next((x for x in reasons or [] if x.get("kind") == "continues"), None)
+    if previous is None or cont is None or not cont.get("your_score") \
+            or cont.get("title") != previous["title"]:
+        return None
+    delta = sequel_delta(sequel_deltas(), previous["mal_id"], mal_id)
+    return {"delta": round(delta, 2),
+            "shown": round(anchored(shown, previous["your_score"], delta), 2)}
 
 
 AIRING_WINDOW = "7 months"
