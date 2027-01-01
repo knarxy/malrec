@@ -1,0 +1,25 @@
+# New versions of what the images are built from, as pull requests. They are
+# notices, not for merging: the next publish puts the tree back as it is in
+# development, where an update is tested first; Dependabot then closes them.
+# Python: requirements.lock is no format Dependabot reads (`make lock`); its
+# packages are in the daily scan of the images (workflows/vulnerabilities.yml).
+version: 2
+updates:
+  - package-ecosystem: docker
+    directories: ["/", "/app"]
+    schedule: {interval: weekly, day: monday, time: "06:00", timezone: Europe/Berlin}
+    groups:
+      base-images: {patterns: ["*"]}
+  - package-ecosystem: docker-compose
+    directory: "/"
+    schedule: {interval: weekly, day: monday, time: "06:00", timezone: Europe/Berlin}
+  - package-ecosystem: npm
+    directory: /app
+    schedule: {interval: monthly}
+    groups:
+      npm: {patterns: ["*"], update-types: [minor, patch]}
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule: {interval: monthly}
+    groups:
+      actions: {patterns: ["*"]}

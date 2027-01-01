@@ -1,0 +1,74 @@
+# The three images malrec runs on, built as they are served and read against
+# the known vulnerabilities every morning. What is found stands in the
+# Security tab, which only the maintainer sees. A run fails when something is
+# new since the last one - GitHub mails that -, not while it stays open.
+name: Vulnerabilities
+
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  scan:
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [api, app, db]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build or pull the image
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          case "$IMAGE" in
+            api) docker build --quiet --tag malrec-scan . ;;
+            app) docker build --quiet --tag malrec-scan app ;;
+            db)  ref=$(sed -n 's/^ *image: *\(.*pgvector.*\)$/\1/p' docker-compose.yml)
+                 docker pull --quiet "$ref"
+                 docker tag "$ref" malrec-scan ;;
+          esac
+      # only what an update would fix, and only what is serious. Without gosu, the
+      # database image's start helper: it drops root and runs nothing else, and
+      # every hole found in Go's library is counted against it
+      - uses: docker://ghcr.io/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+        with:
+          args: >-
+            image --quiet --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed
+            --skip-files usr/local/bin/gosu --format sarif --output trivy.sarif malrec-scan
+      - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: trivy.sarif
+          category: image-${{ matrix.image }}
+
+  report:
+    needs: scan
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      security-events: read
+    steps:
+      - name: Fail on findings the last run did not have
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          last=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/vulnerabilities.yml/runs?status=completed&per_page=1" \
+                 --jq '.workflow_runs[0].updated_at // "1970-01-01T00:00:00Z"')
+          new=$(gh api --paginate "repos/$GITHUB_REPOSITORY/code-scanning/alerts?state=open&per_page=100" \
+                --jq ".[] | select(.created_at > \"$last\") | .number" | wc -l)
+          echo "new since $last: $new"
+          if [ "$new" -gt 0 ]; then
+            echo "::error::$new new findings: https://github.com/$GITHUB_REPOSITORY/security/code-scanning"
+            exit 1
+          fi

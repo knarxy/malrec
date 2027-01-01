@@ -421,6 +421,11 @@ backup, never the live database. `make audit` runs ruff's security rules,
 bandit, vulture, pip-audit, npm audit, semgrep and gitleaks into `audit/`
 (not tracked). `make sim-up` serves the real app on a copy of the database.
 
+On GitHub, `.github/workflows/vulnerabilities.yml` builds the three images every
+morning and reads them against the known vulnerabilities; a run fails when
+something serious and fixable is new. Dependabot names newer base images, npm
+packages and actions (`.github/dependabot.yml`), CodeQL reads the code.
+
 ### Services
 
 The API only enqueues; the `worker` runs one task per user at a time. The API
