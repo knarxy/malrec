@@ -32,7 +32,7 @@ jobs:
         run: |
           case "$IMAGE" in
             api) docker build --quiet --tag malrec-scan . ;;
-            app) docker build --quiet --tag malrec-scan app ;;
+            app) docker build --quiet --tag malrec-scan --build-arg ALPINE_FIXES= app ;;
             db)  ref=$(sed -n 's/^ *image: *\(.*pgvector.*\)$/\1/p' docker-compose.yml)
                  docker pull --quiet "$ref"
                  docker tag "$ref" malrec-scan ;;

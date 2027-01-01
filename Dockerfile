@@ -1,6 +1,8 @@
 # exact base and exact dependency versions (requirements.lock, `make lock`):
-# a rebuild installs what was tested, not whatever is newest that day
-FROM docker.io/library/python:3.15.3-slim
+# a rebuild installs what was tested, not whatever is newest that day. The
+# digest too: a tag is built anew when Debian fixes something, and the daily
+# scan on GitHub has to read what is served. Dependabot names the next one
+FROM docker.io/library/python:3.15.3-slim@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a
 
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 
