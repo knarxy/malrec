@@ -662,7 +662,7 @@ def known_story_ids(user_id: int) -> frozenset[int]:
 def sequel_ids() -> frozenset[int]:
     """Every title with a main-format prequel (SEQUELS_SQL), cached for a
     day: no discovery tab shows them, so their learned orders do not learn
-    from them either (recsys/ltr.py train_for_active)."""
+    from them either (recsys/ltr.py train_orders)."""
     import time
     if not _sequels["ids"] or time.time() - _sequels["at"] > 86400:
         _sequels.update(at=time.time(), ids=frozenset(r["mal_id"] for r in query(SEQUELS_SQL)))

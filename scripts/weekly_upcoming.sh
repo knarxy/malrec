@@ -1,5 +1,6 @@
 #!/bin/sh
-# Weekly "coming soon" refresh (scheduled by /etc/cron.d/malrec): newly
+# Weekly refresh (scheduled by /etc/cron.d/malrec): MAL's data on every anime
+# (scores, members, status, dates; 63 requests), the relations of newly
 # announced seasons and films, AniList data of what is airing, upcoming or
 # recent, then every user's Coming Soon and This Season lists. The admin
 # gets the result by mail, or the log's tail if it failed (malrec.notify).

@@ -67,17 +67,13 @@ class Settings(BaseSettings):
     logs_dir: str = "/app/logs"
 
     # Catalog ingest
-    ranking_types: tuple[str, ...] = (
-        "all", "tv", "movie", "ova", "special", "bypopularity", "favorite", "airing", "upcoming",
-    )
-    ranking_pages: int = 2           # 2 x 500 per ranking type
     # MyAnimeList publishes no rate limit (not in the API reference, the auth
     # docs or the API License Agreement, and no rate-limit response headers).
     # The agreement only forbids "unreasonable burden". 1 req/s is the one
     # concrete figure in circulation; ~3/s sustained triggers 307 load
     # shedding. Chosen conservatively because bulk jobs run for hours.
     mal_rps: float = 1.0
-    anilist_batch: int = 50          # GraphQL Page(perPage:50)
+    anilist_batch: int = 500         # ids named per query; the answer comes in pages of 50
     # Starting guess only: the client re-reads the live limit from the
     # X-RateLimit-Limit header on every response (documented 90/min, currently
     # degraded to 30/min - https://docs.anilist.co/guide/rate-limiting).
@@ -372,6 +368,13 @@ class Settings(BaseSettings):
     # benchmark and production meet it. 0: every rating after the cutoff is a
     # label. (No label and no candidate either: Safe Bets unchanged, bt1_T.)
     ranker_skip_backlog: int = 0
+    # Rankers fitted per learned order, each stopped early on another fifth of
+    # the training users and read as their mean. One, three and five find the
+    # same (1,149 held-out lists, 2027-01-01); three are steadier: of two
+    # trainings that differ by a tenth of their users, Discover's top 10 shares
+    # 87 % (one ranker 84, until 2027-01 73), Safe Bets' 96 % (95, 92). Five
+    # add nothing but time.
+    ranker_members: int = 3
     # Processes the per-user training loops run on (recsys/parallel.py:
     # learned orders, the display calibration); the same results at any
     # number. 1: in the calling process. The lab sets its CPU count.

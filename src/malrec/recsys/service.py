@@ -24,7 +24,7 @@ import numpy as np
 from psycopg.types.json import Jsonb
 
 from ..config import settings
-from ..db import conn, execute, one, query, require_one, returned
+from ..db import conn, one, query, require_one, returned
 from .cf import CFParams, PopulationModel
 from .hybrid import (
     STACK_FEATURES,
@@ -184,9 +184,11 @@ def user_examples(user_id: int, cutoff: dt.datetime | None = None,
 # ------------------------------------------------------------ global model --
 
 def fit_global(activate: bool = True, stack_share: float = 0.15, seed: int = 0,
-               params: CFParams | None = None, exclude: set[int] | None = None) -> dict:
+               params: CFParams | None = None, exclude: set[int] | None = None,
+               candidate: bool = False) -> dict:
     """Fit on every sampled user except a held-out slice for the stacker.
-    `exclude` keeps users out of the fit entirely (the gate's exam users)."""
+    `exclude` keeps users out of the fit entirely (the exam's, recsys/refit.py);
+    `candidate` marks the model as not yet examined."""
     t0 = time.time()
     cols = load_cf_columns()
     # Who fits the population model and who fits the stacker is decided per
@@ -215,13 +217,17 @@ def fit_global(activate: bool = True, stack_share: float = 0.15, seed: int = 0,
     cal_users = held
     stacker = fit_stacker(pop, held, store, seed=seed)
     meta = {"users": len(users), "pop_users": cut, "stack_users": len(held),
-            "calibration_users": "same as stacker", "exam_users_left_out": len(exclude or ()),
+            "calibration_users": "same as stacker",
+            # the learned orders leave them out too (ltr.train_orders)
+            "exam_ids": sorted(exclude or ()),
             "ratings": len(ra), "items": len(pop.items),
             "params": vars(pop.p), "stacker": dict(zip(
                 STACK_FEATURES, [round(float(c), 4) for c in stacker.coef_])),
             "size_calibration": fit_size_calibration(pop, stacker, store, cal_users,
                                                      seed=seed),
             "seconds": round(time.time() - t0, 1)}
+    if candidate:
+        meta["candidate"] = True
     blob = GlobalModel(pop, stacker, meta).dumps()
     with conn() as c, c.cursor() as cur:
         if activate:
@@ -231,6 +237,7 @@ def fit_global(activate: bool = True, stack_share: float = 0.15, seed: int = 0,
         gid = returned(cur)["id"]
         c.commit()
     invalidate()
+    meta = {**meta, "exam_ids": len(meta["exam_ids"])}       # a few hundred, not for the log
     log.info("global model %s: %s", gid, meta)
     return {"id": gid, **meta}
 
@@ -500,6 +507,9 @@ def fit_for_user(user_id: int, mode: str | None = None, half_life: float | None 
 
 # ------------------------------------------------------------- evaluation --
 
+GATE_SPLITS = (25, 30, 35, 40, 45, 50, 55, 60)   # holdout sizes the gate and the report read
+
+
 def temporal_holdout(user_id: int, holdouts: tuple[int, ...] = (30, 40, 50),
                      mode: str | None = None, gm: GlobalModel | None = None,
                      half_life: float | None = None, **opts) -> dict:
@@ -653,175 +663,4 @@ def prospective_compare(before: GlobalModel, after: GlobalModel, gate_user: str 
     if g and g["pairs"] >= PROSPECTIVE_MIN:
         ok = ok and g["rho_after"] >= g["rho_before"] - PROSPECTIVE_TOLERANCE
     out.update(status="passed" if ok else "failed", ok=ok)
-    return out
-
-
-# ------------------------------------------------------------ gated refit --
-
-GATE_SPLITS = (25, 30, 35, 40, 45, 50, 55, 60)
-EXAM_MIN_SCORED = 15          # exam users need a list long enough to split
-EXAM_MIN_USERS = 100          # below this the exam is skipped (gate user rule only)
-# a larger batch is sampled down to this (stable hash); the rest of it trains
-# the candidate. 3,000 gives a standard error near 0.0003 on the mean change
-# (5,383 gave 0.0004 on 2026-10-10), and each exam user costs two fits.
-EXAM_MAX_USERS = 3000
-EXAM_TOLERANCE = 0.002        # mean rank correlation a candidate may lose on the exam
-GATE_USER_VETO = 0.01         # ... and on the gate user's 8 splits, when the exam is not clear
-GATE_USER_FLOOR = 0.05        # a loss no exam result outweighs (a broken fit, not taste)
-GATE_TOLERANCE = 0.002        # without an exam: the old single-user rule
-GATE_MAX_SPLIT_DROP = 0.02
-
-
-EXAM_BATCH_DAYS = 31          # people found this close to the newest one form its batch: a month's
-
-
-def exam_users(since: dt.datetime) -> set[int]:
-    """The newest batch of sampled lists (a month's nights), if its users were
-    first found after `since` (the active model's fit). The active model has
-    never seen them and the candidate is fitted without them, so it is a fair
-    exam for both - while every earlier batch the active model has not seen
-    trains the candidate, so a refit after a failed gate still gains new data.
-    By discovered_at, not fetched_at: a list read again (fullfetch.cf_sample)
-    is new, but the active model has learned from its older state."""
-    rows = query("""WITH unseen AS (SELECT id, n_scored, discovered_at FROM cf_user
-                                     WHERE state='done' AND discovered_at > %s)
-                    SELECT id FROM unseen
-                     WHERE n_scored >= %s
-                       AND discovered_at >= (SELECT max(discovered_at) FROM unseen)
-                                            - make_interval(days => %s)""",
-                 (since, EXAM_MIN_SCORED, EXAM_BATCH_DAYS))
-    ids = sorted(r["id"] for r in rows)
-    if len(ids) > EXAM_MAX_USERS:
-        ids = sorted(ids, key=lambda u: unit_hash("exam", u))[:EXAM_MAX_USERS]
-    return set(ids)
-
-
-def population_exam(gm: GlobalModel, data: dict[int, list[tuple]], users: set[int],
-                    seed: int = 0) -> dict[int, float]:
-    """Rank correlation on each exam user's newest ratings, predicted from
-    their older ones, through the same fit an app user of that size gets."""
-    from ..eval import spearman
-    store = item_store()
-    out: dict[int, float] = {}
-    for u in sorted(users):
-        ratings = data.get(u) or []
-        if len(ratings) < EXAM_MIN_SCORED:
-            continue
-        # seeded per user, so both models see the same split
-        train, test, cutoff = split_user(ratings, np.random.default_rng(seed + u))
-        ex = [Example(m, sc, recency_weight(a, cutoff), a) for m, sc, a in train]
-        um = fit_user(gm.pop, gm.stacker, store, ex, [], mode=blend_mode(len(ex)),
-                      **blend_opts())
-        p = np.asarray(um.predict([m for m, _, _ in test]), dtype=float)
-        y = np.array([sc for _, sc, _ in test])
-        ok = ~np.isnan(p)
-        if ok.sum() >= 5 and y[ok].std() > 0:
-            out[u] = spearman(p[ok], y[ok])
-    return out
-
-
-def gate_decision(user_before: list[float], user_after: list[float],
-                  exam: dict | None) -> tuple[bool, str]:
-    """Whether a candidate population model may replace the active one.
-
-    With an exam (hundreds of users neither model has seen) the exam
-    decides: the candidate fails only if it loses more than EXAM_TOLERANCE
-    of mean rank correlation *and* more than one standard error of the
-    paired difference - two equally good refits differ by about that much,
-    and a bar inside the noise would reject a quarter of them. The gate user
-    vetoes a clear loss on their own 8 splits (mean drop above
-    GATE_USER_VETO) only while the exam is not clearly better (gain within two
-    standard errors): one profile must not keep thousands of lists' gain
-    out (2026-10-10: a 4x larger sample, exam +.010, the owner -.022 - their
-    taste, not a fault). A drop above GATE_USER_FLOOR still refuses - that is
-    a broken fit. Without an exam the old single-user rule applies.
-    """
-    mb, ma = float(np.mean(user_before)), float(np.mean(user_after))
-    if exam is not None:
-        if exam["delta"] < -max(EXAM_TOLERANCE, exam.get("se", 0.0)):
-            return False, "exam failed: the candidate predicts unseen lists worse"
-        if ma < mb - GATE_USER_FLOOR:
-            return False, "gate user floor: far worse on their own holdout"
-        clear = exam["delta"] > 2 * exam.get("se", float("inf"))
-        if ma < mb - GATE_USER_VETO and not clear:
-            return False, "gate user veto: clearly worse on their own holdout"
-        return True, "exam passed" + (" (clearly better; outweighs the gate user)"
-                                      if clear and ma < mb - GATE_USER_VETO else "")
-    worst = min(a - b for a, b in zip(user_after, user_before))
-    if ma < mb - GATE_TOLERANCE or worst < -GATE_MAX_SPLIT_DROP:
-        return False, "gate failed: the new model would cost the gate user accuracy"
-    return True, "gate passed (no exam: too few new lists)"
-
-
-def gated_fit(gate_user: str, dry_run: bool = False, refit_all: bool = False) -> dict:
-    """Fit a new population model inactive and activate it only if it passes
-    gate_decision and prospective_compare on the ratings given after
-    recommendations (which waits, blocking nothing, until there are enough of
-    them). `dry_run` reports the decision without activating anything.
-
-    The exam keeps the newest lists out of the candidate, so a passed
-    candidate lacks exactly the lists that were just added. `refit_all` then
-    fits once more on everything, with the same code, and activates that one
-    if the gate user's holdout does not get worse on it either (otherwise the
-    examined candidate)."""
-    uid = require_one("SELECT id FROM app_user WHERE mal_username=%s", (gate_user,))["id"]
-    current = active_global()
-    cur_row = one("SELECT id, created_at FROM global_model WHERE active")
-    exam_ids = exam_users(cur_row["created_at"]) if cur_row else set()
-    use_exam = len(exam_ids) >= EXAM_MIN_USERS
-    new = fit_global(activate=current is None and not dry_run,
-                     exclude=exam_ids if use_exam else None)
-    if current is None:
-        return {"activated": new["id"], "reason": "no previous model"}
-    candidate = load_global(new["id"])
-    # the gate user at their own half-life and real size: the model they get
-    hl = _half_life(uid)
-    before = temporal_holdout(uid, GATE_SPLITS, gm=current, half_life=hl)
-    after = temporal_holdout(uid, GATE_SPLITS, gm=candidate, half_life=hl)
-    b = [r["spearman"] for r in before["per_holdout"]]
-    a = [r["spearman"] for r in after["per_holdout"]]
-    exam = None
-    if use_exam:
-        data = load_cf_columns().ratings(exam_ids)
-        eb = population_exam(current, data, exam_ids)
-        ea = population_exam(candidate, data, exam_ids)
-        common = sorted(eb.keys() & ea.keys())
-        if len(common) >= EXAM_MIN_USERS:
-            d = np.array([ea[u] - eb[u] for u in common])
-            exam = {"users": len(common),
-                    "rho_before": round(float(np.mean([eb[u] for u in common])), 4),
-                    "rho_after": round(float(np.mean([ea[u] for u in common])), 4),
-                    "delta": round(float(d.mean()), 4),
-                    "se": round(float(d.std(ddof=1) / np.sqrt(len(d))), 4),
-                    "better": int((d > 1e-9).sum()), "worse": int((d < -1e-9).sum())}
-    ok, reason = gate_decision(b, a, exam)
-    pro = prospective_compare(current, candidate, gate_user)
-    if ok and not pro["ok"]:
-        ok, reason = False, "prospective check failed: worse on ratings given after recommendations"
-    out = {"candidate": new["id"], "users": new["users"], "exam": exam,
-           "exam_users_left_out": len(exam_ids) if use_exam else 0,
-           "gate": {"user": gate_user, "half_life": hl, "rho_before": before["spearman"],
-                    "rho_after": after["spearman"],
-                    "worst_split_change": round(min(x - y for x, y in zip(a, b)), 4),
-                    "better": sum(x > y + 1e-9 for x, y in zip(a, b)),
-                    "worse": sum(x < y - 1e-9 for x, y in zip(a, b))},
-           "prospective": pro, "passed": ok, "reason": reason}
-    if ok and not dry_run and refit_all and use_exam:
-        full = fit_global(activate=False)
-        after_full = temporal_holdout(uid, GATE_SPLITS, gm=load_global(full["id"]), half_life=hl)
-        af = [r["spearman"] for r in after_full["per_holdout"]]
-        ok_full, why = gate_decision(b, af, None)
-        out["refit_all"] = {"candidate": full["id"], "users": full["users"],
-                            "rho_after": after_full["spearman"], "passed": ok_full, "reason": why}
-        activate_global(full["id"] if ok_full else new["id"])
-        out["activated"] = full["id"] if ok_full else new["id"]
-    elif ok and not dry_run:
-        activate_global(new["id"])
-        out["activated"] = new["id"]
-    else:
-        out["kept"] = cur_row["id"] if cur_row else None
-    # keep the active model and the two newest others as fallbacks (~24 MB each)
-    execute("DELETE FROM global_model WHERE NOT active AND id NOT IN"
-            " (SELECT id FROM global_model WHERE NOT active ORDER BY id DESC LIMIT 2)")
-    log.info("gated population fit: %s", out)
     return out

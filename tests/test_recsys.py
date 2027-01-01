@@ -9,6 +9,7 @@ handful of ratings.
 from __future__ import annotations
 
 from itertools import pairwise
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -323,30 +324,36 @@ def test_tokens_are_sealed_at_rest(monkeypatch):
 
 
 def test_gate_lets_the_exam_decide_and_keeps_a_user_veto():
-    from malrec.recsys.service import gate_decision
+    from malrec.recsys.refit import gate_decision
     user = [0.75, 0.70, 0.74, 0.72, 0.77, 0.80, 0.82, 0.76]
     # one noisy split down 0.03, mean down 0.005: the old rule would refuse;
     # an exam that says the candidate is better lets it through
     noisy = [u - (0.03 if k == 2 else 0.002) for k, u in enumerate(user)]
-    ok, _ = gate_decision(user, noisy, None)
-    assert not ok
-    ok, why = gate_decision(user, noisy, {"delta": 0.004})
-    assert ok and "exam" in why
+    assert gate_decision(user, noisy, None) == (False, "user_worse")
+    assert gate_decision(user, noisy, {"delta": 0.004}) == (True, "exam_passed")
+    assert gate_decision(user, user, None) == (True, "no_exam")
     # the exam alone can refuse ...
-    ok, why = gate_decision(user, user, {"delta": -0.005})
-    assert not ok and why.startswith("exam failed")
+    assert gate_decision(user, user, {"delta": -0.005}) == (False, "exam_worse")
     # ... the gate user can veto a clear loss on their own splits while the
     # exam is within the noise ...
-    ok, why = gate_decision(user, [u - 0.02 for u in user], {"delta": 0.01})
-    assert not ok and "veto" in why
-    ok, why = gate_decision(user, [u - 0.02 for u in user], {"delta": 0.004, "se": 0.003})
-    assert not ok and "veto" in why
+    worse = [u - 0.02 for u in user]
+    assert gate_decision(user, worse, {"delta": 0.01}) == (False, "user_worse")
+    assert gate_decision(user, worse, {"delta": 0.004, "se": 0.003}) == (False, "user_worse")
     # ... but not against a clearly better exam (2026-10-10: +.010 vs -.022)
-    ok, why = gate_decision(user, [u - 0.022 for u in user], {"delta": 0.0101, "se": 0.002})
-    assert ok and "outweighs" in why
+    assert gate_decision(user, [u - 0.022 for u in user], {"delta": 0.0101, "se": 0.002}
+                         ) == (True, "exam_clearly_better")
     # a far larger loss refuses whatever the exam says
-    ok, why = gate_decision(user, [u - 0.06 for u in user], {"delta": 0.02, "se": 0.002})
-    assert not ok and "floor" in why
+    assert gate_decision(user, [u - 0.06 for u in user], {"delta": 0.02, "se": 0.002}
+                         ) == (False, "user_far_worse")
+
+
+def test_lists_that_find_clearly_less_refuse_a_model_that_predicts_well():
+    from malrec.recsys.refit import gate_decision
+    user, good = [0.75] * 8, {"delta": 0.01, "se": 0.001}
+    assert gate_decision(user, user, good, {"delta": -0.03, "se": 0.006}) == (False, "lists_worse")
+    # within two standard errors, or too little to matter
+    assert gate_decision(user, user, good, {"delta": -0.03, "se": 0.016})[0]
+    assert gate_decision(user, user, good, {"delta": -0.009, "se": 0.001})[0]
 
 
 def test_blend_options_follow_config(monkeypatch):
@@ -398,7 +405,7 @@ def test_feature_importance_is_empty_without_a_personal_model():
 
 
 def test_exam_tolerance_allows_for_noise():
-    from malrec.recsys.service import gate_decision
+    from malrec.recsys.refit import gate_decision
     user = [0.75] * 8
     # the 2026-10-03 dry run: -.0029 with a standard error of .0031 is noise
     assert gate_decision(user, user, {"delta": -0.0029, "se": 0.0031})[0]
@@ -903,43 +910,100 @@ def test_not_for_me_becomes_a_rating_under_the_mean(monkeypatch):
     assert not [e for e in service.user_examples(1, cutoff=now)[1] if e.mal_id == 9]
 
 
-def test_a_passed_exam_activates_a_refit_on_every_list(monkeypatch):
-    """The exam keeps the new lists out of the candidate; with refit_all the
-    model that goes live is refitted on everything - unless the gate user's
-    holdout gets worse on it, then the examined candidate goes live."""
+@pytest.fixture()
+def refitted(monkeypatch):
+    """recsys/refit.py with the work replaced: what it does, in order."""
     import datetime as dt
 
-    from malrec.recsys import service as s
+    from malrec.recsys import refit as r
+    did: list = []
+    ids = iter(range(11, 99))
+    told = SimpleNamespace(did=did, missing=[], live={"id": 7, "created_at": dt.datetime.now(dt.UTC)},
+                           verdict={"passed": True, "reason": "exam_passed"}, exam=set(range(200)))
 
-    fits, activated, ids = [], [], iter(range(11, 100))
-    exam = set(range(1000, 1200))
-    monkeypatch.setattr(s, "require_one", lambda sql, p=None: {"id": 1})
-    monkeypatch.setattr(s, "one", lambda sql, p=None: {"id": 7, "created_at": dt.datetime.now(dt.UTC)})
-    monkeypatch.setattr(s, "active_global", lambda: "current")
-    monkeypatch.setattr(s, "exam_users", lambda since: exam)
+    def fit_global(activate=True, exclude=None, candidate=False):
+        assert candidate
+        did.append(("fit", activate, exclude))
+        return {"id": next(ids), "users": 5000}
+    monkeypatch.setattr(r, "require_one", lambda sql, p=None: {"id": 1})
+    monkeypatch.setattr(r, "one", lambda sql, p=None: told.live)
+    monkeypatch.setattr(r, "exam_users", lambda since: told.exam)
+    monkeypatch.setattr(r, "fit_global", fit_global)
+    monkeypatch.setattr(r.parallel, "apart", lambda fn, *a, **k: fn(*a, **k))
+    monkeypatch.setattr(r.ltr, "train_orders", lambda gid: did.append(("orders", gid)))
+    monkeypatch.setattr(r.ltr, "missing_orders", lambda gid: told.missing)
+    monkeypatch.setattr(r, "_examined", lambda live, new, *a: did.append(("exam", live, new))
+                        or told.verdict)
+    monkeypatch.setattr(r, "activate_global", lambda gid: did.append(("live", gid)))
+    monkeypatch.setattr(r, "execute", lambda sql, p=None: did.append(("drop", *p))
+                        if p and sql.startswith("DELETE") else None)
+    told.run = lambda **k: r.refit("ref", **k)
+    return told
 
-    def fit_global(activate=True, exclude=None, **k):
-        fits.append(exclude)
-        return {"id": next(ids), "users": 5000 if exclude else 5200}
-    monkeypatch.setattr(s, "fit_global", fit_global)
-    monkeypatch.setattr(s, "load_global", lambda gid: f"model{gid}")
-    rho = {"current": 0.80, "model11": 0.80, "model12": 0.81}
-    monkeypatch.setattr(s, "temporal_holdout", lambda uid, splits, gm, half_life=None: {
-        "spearman": rho[gm], "per_holdout": [{"spearman": rho[gm]} for _ in splits]})
-    monkeypatch.setattr(s, "_half_life", lambda uid: 0.5)
-    monkeypatch.setattr(s, "load_cf_columns", lambda: type("C", (), {"ratings": lambda self, u: {}})())
-    monkeypatch.setattr(s, "population_exam", lambda gm, data, users, seed=0:
-                        {u: 0.55 + (0.01 if gm == "model11" else 0.0) for u in users})
-    monkeypatch.setattr(s, "prospective_compare", lambda a, b, u: {"ok": True})
-    monkeypatch.setattr(s, "activate_global", activated.append)
-    monkeypatch.setattr(s, "execute", lambda sql, p=None: 0)
 
-    out = s.gated_fit("ref", refit_all=True)
-    assert fits == [exam, None] and activated == [12] and out["refit_all"]["passed"]
-    rho["model13"], rho["model14"] = 0.80, 0.70   # the full refit is worse for the gate user
-    activated.clear()
-    out = s.gated_fit("ref", refit_all=True)
-    assert activated == [13] and not out["refit_all"]["passed"]
+def test_a_refit_goes_live_whole_and_as_examined(refitted):
+    """One fit, without the exam's people; its orders before the exam; live last."""
+    out = refitted.run()
+    assert refitted.did == [("fit", False, refitted.exam), ("orders", 11), ("exam", 7, 11),
+                            ("live", 11)]
+    assert out["candidate"] == out["activated"] == 11 and out["left_out"] == 200
+
+
+def test_a_refused_refit_changes_nothing(refitted):
+    refitted.verdict = {"passed": False, "reason": "lists_worse"}
+    out = refitted.run()
+    assert ("live", 11) not in refitted.did and out["kept"] == 7 and "activated" not in out
+
+
+def test_a_refit_that_breaks_off_leaves_no_candidate_behind(refitted):
+    refitted.missing = ["discover"]
+    with pytest.raises(RuntimeError, match="discover"):
+        refitted.run()
+    assert refitted.did == [("fit", False, refitted.exam), ("orders", 11), ("drop", 11)]
+
+
+def test_a_dry_refit_decides_and_leaves_nothing(refitted):
+    out = refitted.run(dry_run=True)
+    assert out["passed"] and out["kept"] == 7
+    assert refitted.did[-1] == ("drop", 11) and ("live", 11) not in refitted.did
+
+
+def test_too_few_new_lists_train_the_model_instead_of_examining_it(refitted):
+    refitted.exam = set(range(99))
+    assert refitted.run()["left_out"] == 0
+    assert refitted.did[0] == ("fit", False, None)
+
+
+def test_the_first_refit_has_nothing_to_beat(refitted):
+    refitted.live = None
+    out = refitted.run()
+    assert refitted.did == [("fit", False, None), ("orders", 11), ("live", 11)]
+    assert out["reason"] == "first"
+
+
+def test_up_next_learns_in_a_process_of_its_own(monkeypatch):
+    """Both trainings in one process need more memory than the lab has."""
+    from malrec.recsys import ltr, parallel
+    did = []
+    monkeypatch.setattr(parallel, "apart", lambda fn, *a: did.append((fn.__name__, *a))
+                        or ([{"id": 1}, {"id": 2}] if fn is ltr._train_surfaces else {"id": 3}))
+    assert ltr.train_orders(7, ["safe_bets", "discover", "next_up"]) == [
+        {"id": 1}, {"id": 2}, {"id": 3}]
+    assert did == [("_train_surfaces", 7, ["safe_bets", "discover"], None),
+                   ("_train_next_up", 7, None)]
+    did.clear()
+    ltr.train_orders(7, ["next_up"])
+    assert did == [("_train_next_up", 7, None)]
+
+
+def test_two_states_are_compared_on_the_users_both_were_read_on():
+    from malrec.recsys.refit import compare
+    a = {u: 0.5 for u in range(150)}
+    b = {u: 0.5 + (0.02 if u % 2 else -0.01) for u in range(20, 200)}
+    c = compare(a, b)
+    assert c["users"] == 130 and c["better"] == c["worse"] == 65
+    assert c["delta"] == pytest.approx(0.005) and 0 < c["se"] < 0.002
+    assert compare(a, {u: 0.5 for u in range(99)}) is None
 
 
 def _terms(key):
@@ -991,7 +1055,7 @@ def test_order_ranker_survives_storage():
     y = (X[:, 0] > 0.5).astype(int)
     r = lgb.LGBMRanker(n_estimators=20, min_child_samples=5, verbose=-1)
     r.fit(X, y, group=[40] * 10)
-    a = OrderRanker(r.booster_.model_to_string(), {"trees": 20})
+    a = OrderRanker([r.booster_.model_to_string()], {"trees": 20})
     b = OrderRanker.loads(a.dumps())
     assert np.allclose(a.predict(X), b.predict(X))
     assert np.corrcoef(b.predict(X), X[:, 0])[0, 1] > 0.5
@@ -1309,7 +1373,8 @@ def test_an_unscored_drop_is_a_candidate_of_the_training_query(monkeypatch):
     for on in (False, True):
         monkeypatch.setattr(settings(), "ranker_unscored_drops", on)
         work.clear()
-        ltr.train_tabs(None, None, store, {"safe_bets": (list(range(1, 60)), None)}, {7: es})
+        ltr.train_tabs(None, None, store, {"safe_bets": (list(range(1, 60)), None)},
+                       {u: es for u in range(20)})       # some draw a budget the list has
         assert work and all(50 in w.dropped and 51 not in w.dropped for w in work)
         for w in work:
             assert (50 in w.listed) is not on          # dropped after the cutoff
@@ -1318,8 +1383,32 @@ def test_an_unscored_drop_is_a_candidate_of_the_training_query(monkeypatch):
             assert y[0] < y[1] < y[2]
 
 
+def test_a_learned_order_of_several_rankers(monkeypatch):
+    """config.ranker_members rankers, each stopped early on another fifth of
+    the users, read as their mean; a user stays in their fifth whoever joins."""
+    from malrec.config import Settings
+    from malrec.recsys import ltr
+    assert {ltr.fold(u) for u in range(200)} == set(range(ltr.FOLDS))
+    cfg = Settings(_env_file=None, ranker_members=3)
+    monkeypatch.setattr(ltr, "settings", lambda: cfg)
+    rng = np.random.default_rng(0)
+    Xs = [rng.normal(size=(60, 2)).astype(np.float32) for _ in range(120)]
+    q = ltr._Queries([], None, {}, 0.0, Xs=list(Xs))
+    for u, x in enumerate(Xs):
+        q.ys.append((x[:, 0] > 0.8).astype(int))
+        q.groups.append(60)
+        q.qusers.append(u // 2)
+    r = ltr._fit_ranker(q, "safe_bets", ["a", "b"], 0.0, 0.0)
+    assert len(r.models) == len(r.meta["trees"]) == 3 and len(set(r.models)) == 3
+    alone = [ltr.OrderRanker([m], r.meta).predict(Xs[0]) for m in r.models]
+    assert np.allclose(r.predict(Xs[0]), np.mean(alone, axis=0))
+    again = ltr.OrderRanker.loads(r.dumps())
+    assert np.array_equal(again.predict(Xs[0]), r.predict(Xs[0]))
+    assert np.corrcoef(r.predict(Xs[0]), Xs[0][:, 0])[0, 1] > 0.7
+
+
 def test_removed_settings_keep_the_stored_rankers_current():
-    """The rankers trained before 2026-12-22 carry this fingerprint of the
+    """The rankers trained since 2027-01-01 carry this fingerprint of the
     deployed settings: removing the switched-off ones must not retire them.
     Change it together with a setting that retrains the rankers."""
     from malrec.config import Settings
@@ -1327,7 +1416,7 @@ def test_removed_settings_keep_the_stored_rankers_current():
     cfg = Settings(_env_file=None)
     from unittest import mock
     with mock.patch.object(ltr, "settings", lambda: cfg):
-        assert ltr.fingerprint() == "7c87654da731"
+        assert ltr.fingerprint() == "ef230a9206bf"
 
 
 def test_age_aim_scales_this_years_share():

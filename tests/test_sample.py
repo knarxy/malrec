@@ -211,7 +211,7 @@ def test_a_list_is_not_stored_for_someone_who_left_the_sample(mal):
 
 
 def test_the_exam_is_the_last_months_new_people(mal):
-    from malrec.recsys.service import exam_users
+    from malrec.recsys.refit import exam_users
     since = dt.datetime.now(dt.UTC) - dt.timedelta(days=80)
     renewed = _sampled(f"{PREFIX}reply100", 90)
     weeks = [_sampled(f"{PREFIX}reply20{k}", d) for k, d in enumerate((0, 10, 25))]

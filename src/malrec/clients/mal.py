@@ -176,19 +176,23 @@ class MalClient:
 
     # --------------------------------------------------------------- catalog
 
-    def ranking(self, ranking_type: str, limit: int = 500, offset: int = 0) -> list[dict]:
-        d = self.get("/anime/ranking", {
-            "ranking_type": ranking_type, "limit": limit, "offset": offset,
-            "nsfw": "true", "fields": NODE_FIELDS,
-        })
-        return d.get("data", [])
-
-    def seasonal(self, year: int, season: str, limit: int = 500) -> list[dict]:
-        d = self.get(f"/anime/season/{year}/{season}", {
-            "limit": limit, "sort": "anime_num_list_users", "nsfw": "true",
-            "fields": NODE_FIELDS,
-        })
-        return d.get("data", [])
+    def catalogue(self, limit: int = 500) -> Iterator[list[dict]]:
+        """Every anime on MAL with its full fields, a page at a time: the
+        popularity ranking walked to its end (31,146 titles in 63 requests on
+        2027-01-01, every title of the season lists among them)."""
+        offset = 0
+        while True:
+            d = self.get("/anime/ranking", {
+                "ranking_type": "bypopularity", "limit": limit, "offset": offset,
+                "nsfw": "true", "fields": NODE_FIELDS,
+            })
+            if not d.get("data"):
+                # the walk ends on a page without "next", never on an empty one
+                raise RuntimeError(f"MAL's popularity ranking is empty at offset {offset}")
+            yield [e["node"] for e in d["data"]]
+            if "next" not in d.get("paging", {}):
+                return
+            offset += limit
 
     def details(self, mal_id: int) -> dict:
         return self.get(f"/anime/{mal_id}", {"fields": DETAIL_FIELDS})

@@ -21,9 +21,11 @@ seconds has its stack written to stderr.
 from __future__ import annotations
 
 import gc
+import logging
 import multiprocessing as mp
 import warnings
 from collections.abc import Callable, Sequence
+from concurrent.futures import ProcessPoolExecutor
 from typing import Any, TypeVar
 
 T = TypeVar("T")
@@ -60,6 +62,20 @@ def _call(arg):
 def workers() -> int:
     from ..config import settings
     return max(1, int(settings().train_workers))
+
+
+def _log_as(level: int) -> None:
+    logging.basicConfig(level=level, format="%(asctime)s  %(message)s", datefmt="%H:%M:%S")
+
+
+def apart(fn: Callable[..., R], *args, **kwargs) -> R:
+    """fn(...) in a fresh process, which ends with it: what it held is given
+    back, and no OpenMP team stays behind (above). The monthly run's steps
+    each hold gigabytes; the two trainings of learned orders, one after the
+    other in one process, ran into the lab container's 5 GB (2027-01-01)."""
+    with ProcessPoolExecutor(1, mp_context=mp.get_context("spawn"), initializer=_log_as,
+                             initargs=(logging.getLogger().level,)) as own:
+        return own.submit(fn, *args, **kwargs).result()
 
 
 def run(fn: Callable[[Any, T], R], items: Sequence[T], state: Any,

@@ -95,21 +95,37 @@ STRINGS: dict[str, dict[str, str]] = {
         "monthly.subject.dry": "Monatliche Aktualisierung (Testlauf): {result}",
         "monthly.title.on": "Neues Bevölkerungsmodell ist live",
         "monthly.title.off": "Das bisherige Modell bleibt",
-        "monthly.lead.on": "Der monatliche Lauf hat ein neues Modell trainiert, es hat die Prüfung bestanden "
-                           "und alle Konten wurden neu berechnet.",
-        "monthly.lead.off": "Der monatliche Lauf hat ein neues Modell trainiert, es hat die Prüfung nicht bestanden. "
-                            "Nutzer sehen keine Änderung.",
+        "monthly.lead.on": "Der monatliche Lauf hat ein neues Modell samt gelernten Reihenfolgen trainiert. Beides hat "
+                           "die Prüfung bestanden und ist jetzt live, alle Konten wurden neu berechnet.",
+        "monthly.lead.off": "Der monatliche Lauf hat ein neues Modell samt gelernten Reihenfolgen trainiert. Es hat die "
+                            "Prüfung nicht bestanden, Nutzer sehen keine Änderung.",
         "monthly.lead.dry": "Testlauf: Es wurde nichts aktiviert und niemand neu berechnet.",
         "monthly.gate": "Prüfung",
         "monthly.result": "Ergebnis",
         "monthly.reason": "Begründung",
         "monthly.candidate": "Kandidat",
         "monthly.lists": "{n} Listen",
-        "monthly.exam": "Test auf neuen Listen",
+        "monthly.lists_out": "{n} Listen ({out} neue zurückgehalten für die Prüfung)",
+        "monthly.exam": "Noten vorhersagen, auf neuen Listen",
         "monthly.exam_val": "{users} Listen · ρ {before} → {after} (Δ {delta}, ±{se})",
+        "monthly.exam_lists": "Titel finden, auf neuen Listen",
+        "monthly.exam_lists_val": "{users} Listen · {before} → {after} der später gemochten Titel in Sichere Tipps "
+                                  "oder Entdecken (Δ {delta}, ±{se} Punkte)",
         "monthly.gate_user": "Referenzprofil",
         "monthly.gate_val": "ρ {before} → {after}",
-        "monthly.prospective": "Test mit neuen Bewertungen",
+        "monthly.prospective": "Empfohlen und danach bewertet",
+        "monthly.prospective_val": "{n} Bewertungen · ρ {before} → {after}",
+        "monthly.prospective_wait": "erst {n} von {need} nötigen Bewertungen",
+        "monthly.reason.first": "Das erste Modell, es gab nichts zu vergleichen",
+        "monthly.reason.exam_passed": "Auf den neuen Listen nicht schlechter als das bisherige",
+        "monthly.reason.exam_clearly_better": "Auf den neuen Listen klar besser; das wiegt mehr als das "
+                                              "schlechtere Ergebnis beim Referenzprofil",
+        "monthly.reason.no_exam": "Zu wenige neue Listen für eine Prüfung; beim Referenzprofil nicht schlechter",
+        "monthly.reason.exam_worse": "Sagt Noten auf den neuen Listen schlechter voraus",
+        "monthly.reason.lists_worse": "Die Listen hätten weniger von dem gezeigt, was den Leuten später gefiel",
+        "monthly.reason.user_worse": "Beim Referenzprofil klar schlechter",
+        "monthly.reason.user_far_worse": "Beim Referenzprofil weit schlechter",
+        "monthly.reason.prospective_worse": "Schlechter bei Titeln, die nach einer Empfehlung bewertet wurden",
         "monthly.users": "Konten",
         "monthly.rebuilt": "{ok} neu berechnet, {bad} fehlgeschlagen",
         "monthly.feedback": "Feedback für die Gewichte",
@@ -119,9 +135,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "monthly.passed": "bestanden",
         "monthly.failed": "nicht bestanden",
         "weekly.subject": "Wöchentliche Aktualisierung: {related} neue Verknüpfungen",
-        "weekly.title": "Wöchentliche Aktualisierung: Demnächst und Aktuelle Season",
-        "weekly.lead": "Neu angekündigte Staffeln und Filme wurden geladen, die AniList-Daten laufender und neuer Titel aktualisiert und die Listen „Demnächst“ und „Aktuelle Season“ neu berechnet.",
-        "weekly.catalog": "Katalogeinträge aktualisiert",
+        "weekly.title": "Wöchentliche Aktualisierung: MyAnimeList-Daten, Demnächst, Aktuelle Season",
+        "weekly.lead": "Die MyAnimeList-Daten aller Titel (Note, Beliebtheit, Status, Termine) wurden neu gelesen, neu angekündigte Staffeln und Filme verknüpft, die AniList-Daten laufender und neuer Titel aktualisiert und die Listen „Demnächst“ und „Aktuelle Season“ neu berechnet.",
+        "weekly.catalog": "Titel von MyAnimeList aktualisiert",
         "weekly.related": "Neue Verknüpfungen (Fortsetzungen, Filme …)",
         "weekly.anilist": "AniList aktualisiert (laufend, angekündigt, kürzlich)",
         "weekly.users": "Pro Konto (Demnächst)",
@@ -135,7 +151,11 @@ STRINGS: dict[str, dict[str, str]] = {
         "job.list_sync": "Nächtlicher Listen-Abgleich",
         "job.aggregates": "Nächtliche Aggregate der Stichprobe",
         "job.monthly": "Monatliche Aktualisierung",
-        "job.weekly": "Wöchentliche Demnächst-Aktualisierung",
+        "job.monthly_again": "Monatliche Aktualisierung (letzter Versuch)",
+        "job.note.monthly": "Der bisherige Stand bleibt aktiv. Der Lauf versucht es in der nächsten Nacht erneut.",
+        "job.note.monthly_again": "Der Lauf brach ohne Meldung ab, etwa durch einen Neustart des Servers. "
+                                  "Er beginnt gerade von vorn, das Ergebnis kommt als eigene Mail.",
+        "job.weekly": "Wöchentliche Aktualisierung (MyAnimeList-Daten, Demnächst)",
         "job.sample": "Nächtliche Pflege der Listen-Stichprobe",
         "job.deploy": "Deploy: gelernte Reihenfolge fehlt",
         "kind.rebuild": "Neuberechnung", "kind.sync": "Abgleich", "kind.login_sync": "Abgleich bei Anmeldung",
@@ -175,19 +195,37 @@ STRINGS: dict[str, dict[str, str]] = {
         "monthly.subject.dry": "Monthly refresh (dry run): {result}",
         "monthly.title.on": "A new population model is live",
         "monthly.title.off": "The current model stays",
-        "monthly.lead.on": "The monthly run trained a new model, it passed the check, and every account was rebuilt.",
-        "monthly.lead.off": "The monthly run trained a new model, and it did not pass the check. Users see no change.",
+        "monthly.lead.on": "The monthly run trained a new model and its learned orders. Both passed the check and are "
+                           "live now, and every account was rebuilt.",
+        "monthly.lead.off": "The monthly run trained a new model and its learned orders. They did not pass the check; "
+                            "users see no change.",
         "monthly.lead.dry": "Dry run: nothing was activated and nobody was rebuilt.",
         "monthly.gate": "Check",
         "monthly.result": "Result",
         "monthly.reason": "Reason",
         "monthly.candidate": "Candidate",
         "monthly.lists": "{n} lists",
-        "monthly.exam": "Test on new lists",
+        "monthly.lists_out": "{n} lists ({out} new ones kept back for the check)",
+        "monthly.exam": "Predicting scores, on new lists",
         "monthly.exam_val": "{users} lists · ρ {before} → {after} (Δ {delta}, ±{se})",
+        "monthly.exam_lists": "Finding titles, on new lists",
+        "monthly.exam_lists_val": "{users} lists · {before} → {after} of the titles liked later in Safe Bets or "
+                                  "Discover (Δ {delta}, ±{se} points)",
         "monthly.gate_user": "Reference profile",
         "monthly.gate_val": "ρ {before} → {after}",
-        "monthly.prospective": "Test on new ratings",
+        "monthly.prospective": "Recommended, then rated",
+        "monthly.prospective_val": "{n} ratings · ρ {before} → {after}",
+        "monthly.prospective_wait": "only {n} of the {need} ratings needed so far",
+        "monthly.reason.first": "The first model, nothing to compare it with",
+        "monthly.reason.exam_passed": "No worse on the new lists than the one before",
+        "monthly.reason.exam_clearly_better": "Clearly better on the new lists, which outweighs the worse result on "
+                                              "the reference profile",
+        "monthly.reason.no_exam": "Too few new lists for an exam; no worse on the reference profile",
+        "monthly.reason.exam_worse": "Predicts scores on the new lists worse",
+        "monthly.reason.lists_worse": "The lists would have shown less of what people came to like",
+        "monthly.reason.user_worse": "Clearly worse on the reference profile",
+        "monthly.reason.user_far_worse": "Far worse on the reference profile",
+        "monthly.reason.prospective_worse": "Worse on titles rated after they were recommended",
         "monthly.users": "Accounts",
         "monthly.rebuilt": "{ok} rebuilt, {bad} failed",
         "monthly.feedback": "Feedback for the weights",
@@ -197,9 +235,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "monthly.passed": "passed",
         "monthly.failed": "not passed",
         "weekly.subject": "Weekly refresh: {related} new links",
-        "weekly.title": "Weekly refresh: Coming Soon and This Season",
-        "weekly.lead": "Newly announced seasons and films were loaded, AniList data of airing and recent titles refreshed, and the Coming Soon and This Season lists rebuilt.",
-        "weekly.catalog": "Catalogue entries refreshed",
+        "weekly.title": "Weekly refresh: MyAnimeList data, Coming Soon, This Season",
+        "weekly.lead": "MyAnimeList's data on every title (score, popularity, status, dates) was read again, newly announced seasons and films linked, AniList data of airing and recent titles refreshed, and the Coming Soon and This Season lists rebuilt.",
+        "weekly.catalog": "Titles refreshed from MyAnimeList",
         "weekly.related": "New links (sequels, films, …)",
         "weekly.anilist": "AniList refreshed (airing, announced, recent)",
         "weekly.users": "Per account (Coming Soon)",
@@ -213,7 +251,11 @@ STRINGS: dict[str, dict[str, str]] = {
         "job.list_sync": "Nightly list sync",
         "job.aggregates": "Nightly sample aggregates",
         "job.monthly": "Monthly refresh",
-        "job.weekly": "Weekly Coming Soon refresh",
+        "job.monthly_again": "Monthly refresh (last attempt)",
+        "job.note.monthly": "What was live stays live. The run tries again the next night.",
+        "job.note.monthly_again": "The run broke off without a word, a restart of the server for instance. "
+                                  "It is starting over now; its result comes in a mail of its own.",
+        "job.weekly": "Weekly refresh (MyAnimeList data, Coming Soon)",
         "job.sample": "Nightly turn at the population sample",
         "job.deploy": "Deploy: a learned order is missing",
         "kind.rebuild": "Rebuild", "kind.sync": "Sync", "kind.login_sync": "Sync at sign-in",
@@ -527,31 +569,43 @@ def _fmt(x, nd: int = 3, signed: bool = False) -> str:
     return str(x)
 
 
+def _pct(x: float) -> str:
+    return f"{100 * x:.1f} %"
+
+
 def monthly(fit: dict, log_tail: str = "", dry_run: bool = False, sample: bool = False) -> bool:
-    """The monthly refresh finished: fit is `malrec population fit`'s output."""
+    """The monthly refresh finished: fit is `malrec population refit`'s output."""
     if not enabled():
         return False
     lang = admin_lang()
     on = "activated" in fit and not dry_run
-    cid = fit.get("candidate") or fit.get("activated")
+    cid = fit.get("candidate")
     rows = [(_t(lang, "monthly.result"),
-             _t(lang, "monthly.passed") if fit.get("passed") else _t(lang, "monthly.failed")),
-            (_t(lang, "monthly.candidate"),
-             f"#{cid} · " + _t(lang, "monthly.lists", n=fit.get("users", "—")))]
-    if fit.get("exam"):
-        x = fit["exam"]
-        rows.append((_t(lang, "monthly.exam"), _t(lang, "monthly.exam_val", users=x.get("users"),
-                     before=_fmt(x.get("rho_before")), after=_fmt(x.get("rho_after")),
-                     delta=_fmt(x.get("delta"), 4, signed=True), se=_fmt(x.get("se"), 4))))
-    if fit.get("gate"):
-        g = fit["gate"]
-        rows.append((_t(lang, "monthly.gate_user"), _t(lang, "monthly.gate_val",
-                     before=_fmt(g.get("rho_before")), after=_fmt(g.get("rho_after")))))
-    if fit.get("prospective"):
-        p = fit["prospective"]
-        rows.append((_t(lang, "monthly.prospective"), p.get("note") or p.get("status", "—")))
+             _t(lang, "monthly.passed") if fit.get("passed") else _t(lang, "monthly.failed"))]
     if fit.get("reason"):
-        rows.append((_t(lang, "monthly.reason"), fit["reason"]))
+        rows.append((_t(lang, "monthly.reason"), _t(lang, f"monthly.reason.{fit['reason']}")))
+    rows.append((_t(lang, "monthly.candidate"), f"#{cid} · " + (
+        _t(lang, "monthly.lists_out", n=fit.get("users", "—"), out=fit["left_out"])
+        if fit.get("left_out") else _t(lang, "monthly.lists", n=fit.get("users", "—")))))
+    if x := fit.get("exam"):
+        rows.append((_t(lang, "monthly.exam"), _t(
+            lang, "monthly.exam_val", users=x["users"], before=_fmt(x["before"]),
+            after=_fmt(x["after"]), delta=_fmt(x["delta"], 4, signed=True), se=_fmt(x["se"], 4))))
+    if x := fit.get("lists"):
+        rows.append((_t(lang, "monthly.exam_lists"), _t(
+            lang, "monthly.exam_lists_val", users=x["users"], before=_pct(x["before"]),
+            after=_pct(x["after"]), delta=_fmt(100 * x["delta"], 1, signed=True),
+            se=_fmt(100 * x["se"], 1))))
+    if g := fit.get("gate"):
+        rows.append((_t(lang, "monthly.gate_user"), _t(
+            lang, "monthly.gate_val", before=_fmt(g["before"]), after=_fmt(g["after"]))))
+    if p := fit.get("prospective"):
+        from .recsys.service import PROSPECTIVE_MIN
+        rows.append((_t(lang, "monthly.prospective"),
+                     _t(lang, "monthly.prospective_wait", n=p.get("pairs", 0), need=PROSPECTIVE_MIN)
+                     if p.get("status") == "waiting" else
+                     _t(lang, "monthly.prospective_val", n=p["pairs"],
+                        before=_fmt(p["rho_before"]), after=_fmt(p["rho_after"]))))
     sections = [{"h": _t(lang, "monthly.gate"), "rows": rows}]
     rebuilt = [ln for ln in log_tail.splitlines() if ln.startswith("rebuilt ")]
     failed = [ln for ln in log_tail.splitlines() if "FAILED" in ln and ln.startswith("rebuild of")]
@@ -626,8 +680,9 @@ def job_failed(job: str, detail: str, sample: bool = False) -> bool:
     lang = admin_lang()
     name = _t(lang, f"job.{job}") if f"job.{job}" in STRINGS["en"] else job
     tail = "\n".join(detail.strip().splitlines()[-30:]) or "—"
+    note = [{"p": [_t(lang, f"job.note.{job}")]}] if f"job.note.{job}" in STRINGS["en"] else []
     page, text = render(lang, _t(lang, "job.title", job=name), _t(lang, "job.lead"),
-                        [{"pre": tail}], tone="bad",
+                        [{"pre": tail}, *note], tone="bad",
                         badge=_t(lang, "sample") if sample else None,
                         button=(settings().app_base_url, _t(lang, "open_app")))
     return _deliver("sample" if sample else "job_failed",
@@ -660,14 +715,16 @@ def test(all_kinds: bool = False) -> dict[str, bool]:
             {"kind": "sync", "username": "example_user", "attempts": 1, "finished_at": now,
              "error": "ReadTimeout: api.myanimelist.net"}])
         out["monthly"] = monthly({
-            "candidate": 12, "users": 5019, "passed": True, "activated": 12,
-            "exam": {"users": 812, "rho_before": 0.512, "rho_after": 0.518, "delta": 0.0061,
-                     "se": 0.0031},
-            "gate": {"rho_before": 0.797, "rho_after": 0.794},
-            "prospective": {"note": "12 of 20 recommended titles rated since shown"},
-            "reason": "exam: no worse on new lists"},
+            "candidate": 12, "users": 18284, "left_out": 775, "passed": True, "activated": 12,
+            "reason": "exam_passed",
+            "exam": {"users": 640, "before": 0.5351, "after": 0.5362, "delta": 0.0011,
+                     "se": 0.0010},
+            "lists": {"users": 410, "before": 0.283, "after": 0.287, "delta": 0.004, "se": 0.005},
+            "gate": {"before": 0.762, "after": 0.765},
+            "prospective": {"pairs": 175, "status": "passed", "rho_before": 0.277,
+                            "rho_after": 0.284}},
             log_tail="rebuilt user_a\nrebuilt user_b\nrebuilt user_c\nrebuilt user_d", sample=True)
-        out["weekly"] = weekly({"catalog": 6913, "related": 2,
+        out["weekly"] = weekly({"catalog": 31146, "related": 2,
                                 "rebuilt": "coming_soon for every user"}, sample=True)
         out["job_failed"] = job_failed(
             "backup", "2026-10-04T04:15:02+02:00 only 14 GB free; backup skipped", sample=True)

@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import os
 
+import pytest
+
 from malrec.recsys import parallel
 
 
@@ -64,3 +66,12 @@ def test_the_population_model_is_the_same_on_forked_processes(monkeypatch):
         assert a is not None and b is not None
         assert np.array_equal(a.indptr, b.indptr) and np.array_equal(a.indices, b.indices)
         assert np.array_equal(a.data.view(np.uint64), b.data.view(np.uint64))
+
+
+def test_a_step_apart_leaves_nothing_behind_but_its_result():
+    """Its memory ends with it, and what goes wrong in it is not lost."""
+    import os
+    assert parallel.apart(os.getpid) != os.getpid()
+    assert parallel.apart(sorted, {3, 1, 2}, reverse=True) == [3, 2, 1]
+    with pytest.raises(ValueError, match="invalid literal"):
+        parallel.apart(int, "x")

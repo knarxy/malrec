@@ -1,7 +1,7 @@
 """The four ingest jobs, in the order a cold start runs them.
 
     sync_user_list  -> who we are recommending for
-    sync_catalog    -> the candidate universe (cheap: ~18 MAL calls)
+    sync_catalog    -> the candidate universe (every anime, 63 MAL calls)
     sync_graph      -> recommendation + franchise edges (the expensive one)
     sync_anilist    -> weighted tags and second consensus score
 """
@@ -12,13 +12,14 @@ import logging
 import math
 
 from ..clients.anilist import (
+    PAGE_SIZE,
     RELATION_MAP,
     AniListClient,
     extract_staff,
     extract_tags,
     normalise_media,
 )
-from ..clients.mal import MalApiError, MalClient, normalise_node
+from ..clients.mal import MalClient, normalise_node
 from ..config import settings
 from ..db import log_ingest, query, refresh_franchises, scalar
 from . import store
@@ -69,38 +70,19 @@ def sync_user_list(username: str | None = None, enrich: bool = True,
 
 
 def sync_catalog() -> dict:
-    """Ranking endpoints return up to 500 rows *with full fields*, so the whole
-    candidate universe costs about 18 requests."""
-    cfg = settings()
-    seen: dict[int, dict] = {}
+    """Everything MAL's ranking says about every anime: scores, members,
+    status, dates, genres. 63 requests, about a minute (MalClient.catalogue);
+    each page is stored as it arrives. Until 2027-01 the weekly job read the
+    head of nine rankings and twelve seasons, 6,900 titles, and the data of
+    the other 24,000 stayed as it was first fetched."""
+    n = 0
     with MalClient() as mal:
-        for rt in cfg.ranking_types:
-            for page in range(cfg.ranking_pages):
-                data = mal.ranking(rt, limit=500, offset=page * 500)
-                for e in data:
-                    seen[e["node"]["id"]] = normalise_node(e["node"]) | {"mal_fetched_at": _now()}
-                if len(data) < 500:
-                    break
-            log.info("catalog after %s: %d", rt, len(seen))
-
-        # current and upcoming seasons, which rankings under-cover
-        y = _now().year
-        for year in (y - 1, y, y + 1):
-            for season in ("winter", "spring", "summer", "fall"):
-                try:
-                    for e in mal.seasonal(year, season):
-                        seen.setdefault(e["node"]["id"],
-                                        normalise_node(e["node"]) | {"mal_fetched_at": _now()})
-                except MalApiError as e:
-                    if e.status not in (400, 404):      # a season MAL has no list for yet
-                        raise
-                except RuntimeError:
-                    continue
-
-    store.upsert_anime(list(seen.values()))
-    detail = {"anime": len(seen)}
+        for nodes in mal.catalogue():
+            store.upsert_anime([normalise_node(x) | {"mal_fetched_at": _now()} for x in nodes])
+            n += len(nodes)
+    detail = {"anime": n}
     log_ingest("sync_catalog", "ok", detail)
-    log.info("catalog: %d anime", len(seen))
+    log.info("catalog: %d anime", n)
     return detail
 
 
@@ -344,7 +326,7 @@ def bootstrap(username: str | None = None, with_catalog: bool = True) -> dict:
     """Cold start for one user, fetching only what that user needs.
 
     1. their list                       1 request
-    2. broad candidate metadata        ~30 requests, bulk ranking endpoints
+    2. metadata of every anime          63 requests, the popularity ranking
     3. MAL details for their list     ~250 requests, once
     4. AniList for their rated anime   ~3 batched requests
 
@@ -365,12 +347,11 @@ UPCOMING_MIN_MEMBERS = 1000
 
 
 def sync_upcoming(min_members: int = UPCOMING_MIN_MEMBERS) -> dict:
-    """Keep "coming soon" current: re-read the rankings and season lists
-    (~30 requests; new announcements and status changes arrive with them),
-    then fetch relations for upcoming titles that lack them, so they join
-    their franchise. Titles with fewer than `min_members` list users are left
-    alone - announced sequels of anything people care about pass that
-    within days."""
+    """The weekly refresh: MAL's data of every anime (sync_catalog; new
+    announcements and status changes arrive with it), then relations for
+    upcoming titles that lack them, so they join their franchise. Titles with
+    fewer than `min_members` list users are left alone - announced sequels of
+    anything people care about pass that within days."""
     from .ondemand import ensure_graph
     cat = sync_catalog()
     ids = [r["mal_id"] for r in query(
@@ -390,8 +371,9 @@ def sync_upcoming(min_members: int = UPCOMING_MIN_MEMBERS) -> dict:
 # AniList scores, popularity, tags and recommendations keep moving after the
 # first fetch, most while a show airs and in the months after. The weekly job
 # refreshes what is airing, announced or recent; the monthly one the whole
-# catalogue (~600 requests, ~20 minutes at 30/min). Each age sits below its
-# job's interval, so a run that starts a little early skips nothing.
+# catalogue (~430 requests, ~15 minutes). Each age sits below its job's
+# interval, so a run that starts a little early skips nothing, and a monthly
+# run made up the next night fetches only what the first one did not reach.
 ANILIST_RECENT_DAYS = 120
 ANILIST_REFRESH_AGE = {"recent": dt.timedelta(days=6), "all": dt.timedelta(days=20)}
 
@@ -421,8 +403,8 @@ def refresh_anilist(scope: str = "all", min_members: int = UPCOMING_MIN_MEMBERS)
     sql += " ORDER BY a.mal_num_list_users DESC NULLS LAST"
     ids = [r["mal_id"] for r in query(sql, {"age": ANILIST_REFRESH_AGE[scope],
                                             "days": ANILIST_RECENT_DAYS, "members": min_members})]
-    log.info("anilist refresh (%s): %d anime due (~%.1f min)", scope, len(ids),
-             math.ceil(len(ids) / settings().anilist_batch) / settings().anilist_rpm)
+    log.info("anilist refresh (%s): %d anime due (at most %.0f min)", scope, len(ids),
+             math.ceil(math.ceil(len(ids) / PAGE_SIZE) / settings().anilist_rpm))
     out = {"scope": scope, "due": len(ids), "fetched": ensure_anilist(ids, force=True)}
     log_ingest("refresh_anilist", "ok", out)
     return out

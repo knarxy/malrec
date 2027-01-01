@@ -134,10 +134,9 @@ docker compose --profile lab run --rm lab malrec population fit
 docker compose --profile lab run --rm lab malrec ranker train
 ```
 
-The last step trains the learned orders (about a quarter of an hour on six
-cores); until it has run, and after a population refit until it runs again, the lists use
-their hand-built order. `malrec ranker check` tells you whether they are
-current.
+The last step trains the learned orders (about half an hour on four
+cores); until it has run, the lists use their hand-built order. `malrec ranker
+check` tells you whether they are current.
 
 ### 5️⃣ Sign in 🎉
 
@@ -182,9 +181,9 @@ when background tasks fail, and when the scheduled jobs have run. Try it with
 
 <br>
 
-`scripts/malrec.cron` has a nightly list sync and backup, a weekly "coming
-soon" refresh and a monthly refit of the population model. Adjust the path
-and copy it to `/etc/cron.d/malrec`.
+`scripts/malrec.cron` has a nightly list sync and backup, a weekly refresh of
+MyAnimeList's data and "coming soon", and a monthly refit of the population
+model. Adjust the path and copy it to `/etc/cron.d/malrec`.
 
 </details>
 

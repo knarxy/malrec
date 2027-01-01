@@ -65,19 +65,29 @@ One authorised full fetch (`malrec sync full`) built the population layer:
 | stage | requests | yields |
 |---|---|---|
 | MAL catalogue | ~65 | all ~30,600 anime |
-| AniList catalogue (50 per call) | ~600 | tags, staff, drop rates, relations, recommendations |
+| AniList catalogue (50 per call) | ~430 | tags, staff, drop rates, relations, recommendations |
 | forum user discovery | ~100 | ~6,000 usernames |
 | public user lists | ~6,500 | ~5,000 lists |
 | MAL detail pages (≥5,000 members) | ~9,400 | recommendations, relations, status counts |
 
-The sample grew to ~20,000 lists on 2026-10-09/10. AniList's client reads the live rate limit from its responses
-(documented 90 a minute, currently 30). MAL publishes no limit; the jobs run
+The sample grew to ~20,000 lists on 2026-10-09/10. AniList's client reads the
+live rate limit from its responses (documented 90 a minute, currently 30,
+counted over fixed minutes) and names 500 ids a query, so the third of MAL's
+titles AniList has never heard of costs no requests of its own. MAL publishes no limit; the jobs run
 at 1 request a second.
 
 Sampled users are pseudonymous: the username is kept until the list is
 fetched, then only its hash. App users are not in the sample, and a list
 leaves it when its owner creates an account (`store.leave_sample`), so nobody
 is evaluated on a model that has read their own ratings.
+
+**Keeping the catalogue current.** Every Monday MAL's whole popularity ranking
+is read again (`jobs.sync_catalog`: every anime with its score, members,
+status and dates, 63 requests), so none of MAL's numbers is older than a week.
+AniList's data on what airs, is announced or is recent follows in the same job;
+the whole catalogue has its turn in the monthly run, before the fit (`malrec
+sync anilist-refresh`, ~15 minutes). Detail pages (one request a title) are read once: what they add is
+shown as evidence, the model does not use it.
 
 **Keeping the sample current.** Every night at 02:45
 `scripts/nightly_sample.sh` (`malrec sync sample`, ~1,000 requests, 20 minutes)
@@ -95,11 +105,14 @@ older titles. Of the first 1,254 lists read again (2026-12-22) 90 % had moved in
 the 90 days before, of the others 52 %; they held 6.2 of the 30 largest autumn
 2026 series each, the others 2.0.
 
-On the 1st of each month `scripts/monthly_refresh.sh` refits the population
-model on the sample behind a gate (Evaluation). The month's new people are its
-exam: the active model has not seen them, and the candidate is fitted without
-them. A list read again never sits it, the active model has learned from its
-older state.
+On the 1st of each month `scripts/monthly_refresh.sh` makes a new population
+model and its learned orders from the sample (`recsys/refit.py`). Both are
+finished next to the live ones, examined together (Evaluation) and put live in
+one step; then every account is rebuilt. The month's new people are the exam:
+the live state has not seen them, and the new one is made without them, so they
+are learned from a month later. A list read again never sits it, the live model
+has learned from its older state. A run that breaks off leaves everything as it
+was, mails the admin, and is made up the next night.
 
 **Series and franchises** (`recsys/series.py`, rebuilt after every catalogue
 sync). A *series* is one story: its seasons and films, other versions of it,
@@ -174,12 +187,13 @@ rank key = calibrated prediction + relevance bonus + novelty bonus - risk
   weighs all ratings the same, at most 0.15 points either way.
 
 **The learned order** (`recsys/ltr.py`; Safe Bets 0.5, all of it below 40
-ratings; Discover 0.75). A LightGBM lambdarank model per tab re-ranks the
-key's first 600 and is mixed with the key as z-scores. It is trained for each
-population model on 2,400 held-out lists, each cut at two of five sizes
-(10-400 entries): what the user went on to rate at least their mean is a hit,
-1.5 above it a strong one, a point under it or dropped with a score ranks
-below never watched. Inputs are the key's own terms plus the title's age, the
+ratings; Discover 0.75). LightGBM lambdarank models, three per tab and read as
+their mean, re-rank the key's first 600 and are mixed with the key as z-scores.
+They are trained for each population model on the ~2,800 lists held out for it,
+each of the three stopped early on another fifth of them. A list is cut at two
+of five sizes (10-400 entries): what the user went on to rate at least their
+mean is a hit, 1.5 above it a strong one, a point under it or dropped with a
+score ranks below never watched. Inputs are the key's own terms plus the title's age, the
 user's taste for that age and for long series, how closely they follow MAL's
 score and how mainstream their list is; for Safe Bets also the population
 model's parts one by one. Discover's labels are balanced by the user's age
@@ -271,12 +285,27 @@ recall@50 .114 / .134 / .149 -> .130 / .160 / .182 at 25 / 150 / 400 entries,
 the tabs' first 50 together .142 / .183 / .198 -> .192 / .234 / .265
 (2026-11-07, before the leak below was found).
 
-**The population gate** (`malrec population fit --gate-user`). The newest
-batch of lists is the exam: the candidate is fitted without it, the active
-model predates it. It fails if it loses more than .002 mean rho *and* more
-than one standard error. The gate user vetoes a loss above .01 on their own 8
-splits while the exam is within two standard errors, and above .05 always. With
-fewer than 100 new lists their splits decide alone.
+**The monthly gate** (`malrec population refit`; `--dry-run` only reports). The
+newest month's lists are the exam: the live state predates them, the candidate
+and its learned orders are made without them. A model that has read a list
+predicts it better (+.031 rho, 2027-01-01), so an exam on lists the candidate
+knows says nothing. Two things are compared:
+
+- *ratings*: the candidate fails if it loses more than .002 mean rho *and* more
+  than one standard error;
+- *lists*: every exam list is cut half a year ago and Safe Bets and Discover are
+  built from it with either state. What counts is the share of the titles liked
+  since that stand in the first 50. The candidate fails if it loses more than
+  .01 and more than two standard errors. With the 107 usable lists of 2027-01-01
+  that is .031: this check catches a broken order, not a slightly worse one.
+
+The gate user vetoes a loss above .01 on their own 8 splits while the rating
+exam is within two standard errors, and above .05 always. With fewer than 100
+new lists their splits decide alone.
+
+Every step runs in a process of its own (`parallel.apart`), which gives its
+memory back: the two trainings of learned orders, one after the other in one
+process, ran into the lab container's 5 GB.
 
 **In use.** `malrec report` (admin panel) says what became of each tab's top 10
 and of the cards seen, by account, and compares before and after
@@ -411,10 +440,11 @@ its text, under an advisory lock and a 15-second lock timeout.
 
 | when | job | cost |
 |---|---|---|
+| nightly 02:45 | `scripts/nightly_sample.sh`: the population sample (section 1) | ~1,000 MAL requests |
 | nightly 03:15 | every approved account's list, rebuilds for those that changed | 1-2 MAL requests per user, plus new titles |
 | nightly 04:15 | `scripts/backup.sh`: `pg_dump -Fc`, read back, 7 kept, skipped below 20 GB free | ~340 MB each |
-| Mondays 03:45 | season lists, announcements, AniList for what airs; Coming Soon and This Season rebuilt | ~30-60 MAL requests |
-| 1st, 03:30 | `scripts/monthly_refresh.sh`: sample, AniList for the whole catalogue, gated refit, learned orders (Safe Bets, Discover, Up Next), rebuilds, report | ~850 MAL, ~600 AniList requests |
+| Mondays 03:45 | MAL's data on every anime, announcements, AniList for what airs; Coming Soon and This Season rebuilt | ~65-100 MAL requests |
+| 1st, 04:30 | `scripts/monthly_refresh.sh`: AniList for the whole catalogue (~15 minutes), new population model and learned orders (Safe Bets, Discover, Up Next), exam, rebuilds, report. After 04:00, when a host that updates itself may restart; started every night, it ends at once when the month is done | ~430 AniList requests |
 
 The MAL jobs share a lock. Dumps are not encrypted; only the MAL tokens inside
 are, with `TOKEN_KEY` from `.env`, which the dumps do not contain: keep a copy

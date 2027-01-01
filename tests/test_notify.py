@@ -131,6 +131,53 @@ def _plain(msg) -> str:
                 ).get_payload(decode=True).decode()
 
 
+FIT = {"candidate": 22, "users": 18284, "left_out": 775, "passed": True, "activated": 22,
+       "reason": "exam_passed",
+       "exam": {"users": 640, "before": 0.5351, "after": 0.5362, "delta": 0.0011, "se": 0.001},
+       "lists": {"users": 410, "before": 0.283, "after": 0.287, "delta": 0.004, "se": 0.005},
+       "gate": {"before": 0.762, "after": 0.765},
+       "prospective": {"pairs": 175, "status": "passed", "rho_before": 0.277, "rho_after": 0.284}}
+
+
+def test_monthly_names_the_model_that_went_live_and_what_it_was_examined_on(mailer, monkeypatch):
+    monkeypatch.setattr(notify, "scalar", lambda *a, **k: 22)
+    assert notify.monthly(FIT, "rebuilt a\nrebuilt b\nrebuild of c FAILED (continuing)") is True
+    text = _plain(mailer[-1])
+    assert "#22" in mailer[-1]["Subject"] and "#22 · 18284 Listen (775 neue" in text
+    assert "410 Listen · 28.3 % → 28.7 %" in text and "+0.4, ±0.5 Punkte" in text
+    assert "nicht schlechter als das bisherige" in text and "175 Bewertungen" in text
+    assert "2 neu berechnet, 1 fehlgeschlagen" in text
+    # refused: the live one's number, nobody rebuilt
+    monkeypatch.setattr(notify, "scalar", lambda *a, **k: 21)
+    refused = {k: v for k, v in FIT.items() if k != "activated"} | {
+        "passed": False, "reason": "lists_worse", "kept": 21,
+        "prospective": {"pairs": 12, "status": "waiting", "note": "12 of 20"}}
+    assert notify.monthly(refused) is True
+    text = _plain(mailer[-1])
+    assert "#21 bleibt" in mailer[-1]["Subject"] and "erst 12 von 20" in text
+    assert "weniger von dem gezeigt" in text and "neu berechnet," not in text
+
+
+def test_every_reason_of_the_refit_has_its_words():
+    import re
+    from pathlib import Path
+    src = (Path(notify.__file__).parent / "recsys/refit.py").read_text()
+    codes = set(re.findall(r'(?:True|False), "([a-z_]+)"', src)) - {"reason"} | {"first"}
+    assert len(codes) == 9
+    for lang in ("de", "en"):
+        assert {k.rsplit(".", 1)[1] for k in notify.STRINGS[lang]
+                if k.startswith("monthly.reason.")} == codes
+
+
+def test_a_failed_monthly_run_says_that_it_tries_again(mailer):
+    assert notify.job_failed("monthly", "Killed") is True
+    assert "in der nächsten Nacht erneut" in _plain(mailer[-1])
+    assert notify.job_failed("monthly_again", "reading") is True
+    assert "beginnt gerade von vorn" in _plain(mailer[-1])
+    assert notify.job_failed("backup", "disk full") is True
+    assert "erneut" not in _plain(mailer[-1])
+
+
 @pytest.mark.parametrize("line, shown", [
     ('anilist refreshed: {"scope":"all","due":123,"fetched":120}',
      "120 von 123 fälligen Titeln aktualisiert"),
@@ -138,8 +185,8 @@ def _plain(msg) -> str:
 ])
 def test_monthly_reports_the_anilist_refresh_from_the_log(mailer, monkeypatch, line, shown):
     monkeypatch.setattr(notify, "scalar", lambda *a, **k: 7)
-    log = f"=== monthly refresh ===\n{line}\nnew model not activated; users unchanged\n"
-    assert notify.monthly({"candidate": 8, "passed": False}, log) is True
+    log = f"=== monthly refresh ===\n{line}\nthe candidate was refused; users unchanged\n"
+    assert notify.monthly({"candidate": 8, "passed": False, "reason": "exam_worse", "kept": 7}, log) is True
     assert shown in _plain(mailer[-1])
 
 

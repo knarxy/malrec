@@ -11,7 +11,7 @@ Parts, each timed:
          (0: all, as a population fit does) at --sizes: the table as is
   pop    the population model's fits (not in the default parts): MF and
          kNN, list co-occurrence, EASE - their matrices hashed
-  next   Up Next's training queries (next_order.active_queries) for the
+  next   Up Next's training queries (next_order.model_queries) for the
          first --users stacker users (not in the default parts), hashed
 
 Both trees should read one frozen catalogue (--frozen FILE, written on first
@@ -202,15 +202,16 @@ def part_pop(out: dict, cols, profile: str | None) -> None:
 
 
 def part_next(out: dict, lists: dict, n: int) -> None:
-    """Up Next's training queries (next_order.active_queries) for the first
+    """Up Next's training queries (next_order.model_queries) for the first
     --users stacker users, hashed."""
     from malrec.recsys import next_order
+    from malrec.recsys.service import active_global
     sub = {u: lists[u] for u in sorted(lists)[:n]} if n else lists
     # one moment for every run (today's start, UTC): the training windows
     # move with the clock, and two runs minutes apart would cut lists apart
     end = dt.datetime.now(dt.UTC).replace(hour=0, minute=0, second=0, microsecond=0)
     t = time.time()
-    Xs, ys, us = next_order.active_queries(sub, end)
+    Xs, ys, us = next_order.model_queries(active_global(), sub, end)
     out["t_next"] = round(time.time() - t, 1)
     out["next"] = sha(b"".join(np.ascontiguousarray(x).tobytes() for x in Xs)
                       + b"".join(np.asarray(y, dtype=np.int64).tobytes() for y in ys)

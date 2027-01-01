@@ -58,50 +58,57 @@ def features(cands: list[dict], user_mean: float, n_list: int, day: int) -> np.n
 
 @dataclass
 class NextOrder:
-    """The fitted ranker and what it learned from; it reads the FEATURES
-    columns in meta["features"]."""
-    model_str: str
+    """The fitted rankers (config.ranker_members, read as their mean) and what
+    they learned from; they read the FEATURES columns in meta["features"]."""
+    models: list[str]
     meta: dict
-    _booster: Any = field(default=None, repr=False, compare=False)
+    _boosters: Any = field(default=None, repr=False, compare=False)
 
     def score(self, X: np.ndarray) -> np.ndarray:
-        if self._booster is None:
+        if self._boosters is None:
             import lightgbm as lgb
-            self._booster = lgb.Booster(model_str=self.model_str)
+            self._boosters = [lgb.Booster(model_str=m) for m in self.models]
         cols = [FEATURES.index(n) for n in self.meta.get("features", FEATURES)]
         # one thread: the same scores, and no OpenMP team (recsys/ltr.py OrderRanker)
-        return np.asarray(self._booster.predict(X[:, cols], num_threads=1), dtype=float)
+        return np.mean([b.predict(X[:, cols], num_threads=1) for b in self._boosters], axis=0)
 
 
 def fit(Xs: list[np.ndarray], ys: list[np.ndarray], users: list[int], seed: int = 3,
-        drop: tuple[str, ...] = ()) -> NextOrder:
-    """LambdaMART on the queries (one per user and moment), a fifth of the
-    users held out for early stopping on NDCG@5; without the FEATURES in
-    `drop`."""
+        drop: tuple[str, ...] = (), members: int | None = None) -> NextOrder:
+    """LambdaMART on the queries (one per user and moment): `members`
+    (config.ranker_members) rankers, each with another fifth of the users held
+    out for early stopping on NDCG@5; without the FEATURES in `drop`."""
     import lightgbm as lgb
+
+    from ..config import settings
+    from .ltr import FOLDS, fold
+    members = settings().ranker_members if members is None else members
     names = tuple(n for n in FEATURES if n not in drop)
     cols = [FEATURES.index(n) for n in names]
     Xs = [X[:, cols] for X in Xs]
     groups = [len(y) for y in ys]
-    val_u = set(sorted(set(users))[::5])
-    tr = [k for k, u in enumerate(users) if u not in val_u]
-    va = [k for k, u in enumerate(users) if u in val_u]
 
     def take(idx):
         return (np.vstack([Xs[k] for k in idx]), np.concatenate([ys[k] for k in idx]),
                 [groups[k] for k in idx])
-    Xt, yt, gt = take(tr)
-    Xv, yv, gv = take(va)
-    ranker = lgb.LGBMRanker(**(LGBM | {"random_state": seed}))
-    ranker.fit(Xt, yt, group=gt, eval_set=[(Xv, yv)], eval_group=[gv], eval_at=[5],
-               callbacks=[lgb.early_stopping(30, verbose=False)])
-    gain = ranker.booster_.feature_importance("gain")
-    tot = float(gain.sum()) or 1.0
-    meta = {"queries": len(ys), "users": len(set(users)), "candidates": int(sum(groups)),
+    everyone = sorted(set(users))
+    models, trees, gains = [], [], []
+    for m in range(max(1, members)):
+        val_u = {u for u in everyone if fold(u) == m % FOLDS}
+        Xt, yt, gt = take([k for k, u in enumerate(users) if u not in val_u])
+        Xv, yv, gv = take([k for k, u in enumerate(users) if u in val_u])
+        ranker = lgb.LGBMRanker(**(LGBM | {"random_state": seed + m}))
+        ranker.fit(Xt, yt, group=gt, eval_X=Xv, eval_y=yv, eval_group=[gv], eval_at=[5],
+                   callbacks=[lgb.early_stopping(30, verbose=False)])
+        models.append(ranker.booster_.model_to_string(num_iteration=ranker.best_iteration_))
+        trees.append(int(ranker.best_iteration_ or 0))
+        gain = ranker.booster_.feature_importance("gain")
+        gains.append(gain / (float(gain.sum()) or 1.0))
+    meta = {"queries": len(ys), "users": len(everyone), "candidates": int(sum(groups)),
             "began": int(sum(int((y >= BEGAN).sum()) for y in ys)),
-            "trees": int(ranker.best_iteration_ or 0), "features": list(names),
-            "gain": {n: round(float(v) / tot, 4) for n, v in zip(names, gain)}}
-    return NextOrder(ranker.booster_.model_to_string(num_iteration=ranker.best_iteration_), meta)
+            "trees": trees, "features": list(names),
+            "gain": {n: round(float(v), 4) for n, v in zip(names, np.mean(gains, axis=0))}}
+    return NextOrder(models, meta)
 
 
 # ------------------------------------------------------------- training --
@@ -191,28 +198,23 @@ def candidate(m: int, offer: dict, predicted: float, row: dict, deltas: dict | N
             "mal_mean": row.get("mal_mean")}
 
 
-def train_for_active(max_users: int = 2400) -> dict:
-    """Train Up Next's learned order for the active population model on its
-    stacker users (ltr.stacker_lists) and store it (order_ranker, surface
+def train(gid: int, gm, lists: dict[int, list[dict]]) -> dict:
+    """Train Up Next's learned order for population model `gm` (stored as
+    `gid`) on `lists` (ltr.stacker_lists) and store it (order_ranker, surface
     next_up); the order next_up_order "learned" serves."""
-    from ..db import one
     from . import ltr
-    row = one("SELECT id FROM global_model WHERE active")
-    if row is None:
-        raise RuntimeError("no active population model")
-    Xs, ys, us = active_queries(ltr.stacker_lists(max_users))
+    Xs, ys, us = model_queries(gm, lists)
     if len(ys) < 50:
         raise RuntimeError(f"Up Next's learned order: {len(ys)} queries, too few to train")
     ranker = fit(Xs, ys, us, drop=SERVED_DROP)
     ranker.meta |= {"settings": ltr.fingerprint(), "surface": "next_up"}
-    return _store(row["id"], ranker)
+    return _store(gid, ranker)
 
 
-def active_queries(lists: dict[int, list[dict]], end=None
-                   ) -> tuple[list[np.ndarray], list[np.ndarray], list[int]]:
-    """queries() for `lists` (ltr.stacker_lists) with the active population
-    model, as train_for_active learns from them; the moments before `end`
-    (now)."""
+def model_queries(gm, lists: dict[int, list[dict]], end=None
+                  ) -> tuple[list[np.ndarray], list[np.ndarray], list[int]]:
+    """queries() for `lists` (ltr.stacker_lists) with population model `gm`,
+    as train() learns from them; the moments before `end` (now)."""
     import datetime as dt
 
     from ..config import settings
@@ -222,10 +224,7 @@ def active_queries(lists: dict[int, list[dict]], end=None
     from .hybrid import fit_user
     from .pool import continuations, prequel_chains
     from .scorer import HybridScorer
-    from .service import active_global, blend_mode, blend_opts, item_store
-    gm = active_global()
-    if gm is None:
-        raise RuntimeError("no active population model")
+    from .service import blend_mode, blend_opts, item_store
     cfg = settings()
     store = item_store()
     rows = {r["mal_id"]: r for r in query(
@@ -274,8 +273,10 @@ def _store(gid: int, ranker: NextOrder) -> dict:
     with conn() as c, c.cursor() as cur:
         cur.execute("INSERT INTO order_ranker (global_model_id, surface, meta, artifact)"
                     " VALUES (%s, 'next_up', %s, %s) RETURNING id",
-                    (gid, Jsonb(ranker.meta), pickle.dumps({"model_str": ranker.model_str,
-                                                            "meta": ranker.meta})))
+                    (gid, Jsonb(ranker.meta), pickle.dumps({
+                        # model_str: what the code before 2027-01 reads
+                        "models": ranker.models, "model_str": ranker.models[0],
+                        "meta": ranker.meta})))
         rid = returned(cur)["id"]
         cur.execute("DELETE FROM order_ranker WHERE global_model_id=%s AND surface='next_up'"
                     " AND id NOT IN (SELECT id FROM order_ranker WHERE global_model_id=%s"
@@ -300,5 +301,5 @@ def active() -> NextOrder | None:
     if _loaded["id"] != r["id"]:
         d = pickle.loads(bytes(require_one("SELECT artifact FROM order_ranker WHERE id=%s",
                                            (r["id"],))["artifact"]))
-        _loaded.update(id=r["id"], ranker=NextOrder(d["model_str"], d["meta"]))
+        _loaded.update(id=r["id"], ranker=NextOrder(d.get("models") or [d["model_str"]], d["meta"]))
     return _loaded["ranker"]

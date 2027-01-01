@@ -56,7 +56,7 @@ def sync_list(user: str = typer.Option(None)) -> None:
 
 @sync_app.command("catalog")
 def sync_catalog() -> None:
-    """Pull the candidate universe from the ranking and seasonal endpoints."""
+    """Read every anime's data from MAL's ranking (63 requests)."""
     _setup()
     typer.echo(json.dumps(jobs.sync_catalog(), indent=2))
 
@@ -85,7 +85,7 @@ def sync_anilist(limit: int = typer.Option(None),
 @sync_app.command("anilist-refresh")
 def sync_anilist_refresh(scope: str = typer.Option("all", help="'recent' (airing, upcoming, "
                                                    "recent; weekly) or 'all' (monthly)")) -> None:
-    """Refetch AniList data that has gone stale (~20 minutes for 'all')."""
+    """Refetch AniList data that has gone stale (~15 minutes for 'all')."""
     _setup()
     typer.echo(json.dumps(jobs.refresh_anilist(scope), indent=2))
 
@@ -119,8 +119,8 @@ def sync_users_cmd() -> None:
 @sync_app.command("upcoming")
 def sync_upcoming_cmd(rebuild: bool = typer.Option(True, help="rebuild every user's coming_soon "
                                                    "and this_season")) -> None:
-    """Catalogue + relations of newly announced titles (~30-60 requests),
-    AniList for what is airing or recent."""
+    """MAL's data of every anime (63 requests), relations of newly announced
+    titles, AniList for what is airing or recent."""
     _setup()
     from .ingest.jobs import sync_upcoming
     out = sync_upcoming()
@@ -243,27 +243,34 @@ app.add_typer(population_app, name="population")
 
 
 @population_app.command("fit")
-def population_fit(gate_user: str = typer.Option(
-        None, help="activate only if this user's temporal holdout does not get worse"),
-        dry_run: bool = typer.Option(False, help="report the gate decision, activate nothing"),
-        refit_all: bool = typer.Option(False, help="after a passed exam, refit on every list "
-                                                   "(the exam's too) and activate that")
-        ) -> None:
+def population_fit() -> None:
     """Fit item biases, co-rating similarities and latent factors from the CF
-    sample, plus the stacker that blends them, and make it the active model
-    (with --gate-user, only if it passes that user's holdout)."""
-    from .recsys.service import fit_global, gated_fit
+    sample, plus the stacker that blends them, and make it the active model:
+    the first one. `malrec ranker train` gives it its learned orders."""
+    from .recsys.service import fit_global
     _setup()
-    out = (gated_fit(gate_user, dry_run=dry_run, refit_all=refit_all) if gate_user
-           else fit_global(activate=not dry_run))
-    typer.echo(json.dumps(out, indent=2, default=str))
+    typer.echo(json.dumps(fit_global(), indent=2, default=str))
+
+
+@population_app.command("refit")
+def population_refit(gate_user: str = typer.Option(
+        None, help="whose own temporal holdout must not get clearly worse (default: MALREC_USER)"),
+        dry_run: bool = typer.Option(False, help="report the decision, change nothing")) -> None:
+    """A new model with learned orders of its own, examined against the live
+    ones on people neither has seen, and put live in one step if it passes
+    (recsys/refit.py; scripts/monthly_refresh.sh runs it)."""
+    from .recsys.refit import refit
+    _setup()
+    if not (gate_user := gate_user or settings().malrec_user):
+        raise typer.BadParameter("no gate user: give --gate-user or set MALREC_USER")
+    typer.echo(json.dumps(refit(gate_user, dry_run), indent=2, default=str))
 
 
 @population_app.command("exclude-app-users")
 def population_exclude_app_users() -> None:
     """Take every app user's own public list out of the sample (accounts
     created from now on leave it when they are created). The active model
-    keeps what it was fitted on until the next `population fit`."""
+    keeps what it was fitted on until the next `population refit`."""
     from .db import conn
     from .ingest.store import leave_sample
     _setup()
@@ -303,25 +310,24 @@ app.add_typer(ranker_app, name="ranker")
 
 
 @ranker_app.command("train")
-def ranker_train(users: int = typer.Option(2400, help="stacker users to learn from"),
+def ranker_train(users: int = typer.Option(None, help="stacker users to learn from (default: all)"),
+                 model: int = typer.Option(None, help="population model id (default: the active one)"),
                  surface: Annotated[list[str] | None, typer.Option(
                      help="tab(s) to train; default: Safe Bets and every tab switched on")] = None,
                  if_missing: bool = typer.Option(
                      False, help="only tabs the active population model has no ranker for yet")
                  ) -> None:
-    """Train learned orders for the active population model on its stacker
-    users (the tabs in one pass, a few hundred MB). Used only for tabs whose
-    weight setting is > 0 (recsys/ltr.py SURFACES), and Up Next's while
-    next_up_order is "learned" (recsys/next_order.py; `--surface next_up`)."""
+    """Train learned orders for a population model on its stacker users (the
+    tabs in one pass). Used only for tabs whose weight setting is > 0
+    (recsys/ltr.py SURFACES), and Up Next's while next_up_order is "learned"
+    (recsys/next_order.py; `--surface next_up`)."""
     from .recsys import next_order
-    from .recsys.ltr import SURFACES, enabled_surfaces, has_ranker, train_for_active
+    from .recsys.ltr import SURFACES, has_ranker, learned_tabs, train_orders
     _setup()
-    learned_next = settings().next_up_order == "learned"
-    tabs = list(surface) if surface else sorted(
-        {"safe_bets", *enabled_surfaces()}, key=list(SURFACES).index) + (
-        ["next_up"] if learned_next else [])
+    if model and if_missing:
+        raise typer.BadParameter("--if-missing looks at the active population model only")
     todo = []
-    for tab in tabs:
+    for tab in surface or learned_tabs():
         if tab not in SURFACES and tab != "next_up":
             typer.echo(f"no learned order for {tab!r}; one of {sorted(SURFACES)} or next_up",
                        err=True)
@@ -331,11 +337,8 @@ def ranker_train(users: int = typer.Option(2400, help="stacker users to learn fr
             typer.echo(f"{tab}: the active population model has a ranker; nothing to do")
             continue
         todo.append(tab)
-    tabs_todo = tuple(t for t in todo if t != "next_up")
-    for r in train_for_active(users, tabs_todo) if tabs_todo else []:
+    for r in train_orders(model, todo, users) if todo else []:
         typer.echo(json.dumps(r, indent=2, default=str))
-    if "next_up" in todo:
-        typer.echo(json.dumps(next_order.train_for_active(users), indent=2, default=str))
 
 
 @ranker_app.command("check")
@@ -519,7 +522,7 @@ def notify_nightly() -> None:
 
 
 @notify_app.command("job-failed")
-def notify_job_failed(job: str = typer.Option(..., help="backup, list_sync, aggregates, monthly or weekly")
+def notify_job_failed(job: str = typer.Option(..., help="job.* in notify.STRINGS")
                       ) -> None:
     """Mail that a scheduled job failed; the tail of its log comes on stdin."""
     import sys

@@ -1,11 +1,14 @@
 # malrec: nightly list sync of app users (so scores and status changes made on
 # MyAnimeList itself reach the model), nightly turn at the population sample,
-# nightly database backup, weekly "coming soon" refresh (~30-60 MAL requests),
-# monthly fit of the population model (scripts/).
+# nightly database backup, weekly refresh of MAL's data on every anime (~65
+# requests), monthly refit of the population model (scripts/).
 # Install as /etc/cron.d/malrec on the server.
 SHELL=/bin/sh
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-30 3 1 * * root /opt/malrec/scripts/monthly_refresh.sh
+# after 04:00, when the host may restart for its updates, and after the backup.
+# Every night: the first of a month on which it gets through does the work, so
+# a run that broke off is made up; the others end at once
+30 4 * * * root /opt/malrec/scripts/monthly_refresh.sh
 15 4 * * * root /opt/malrec/scripts/backup.sh
 # the MAL jobs share the refresh lock, so they never run at once (1 req/s total);
 # each mails the admin its result or failure (malrec.notify)

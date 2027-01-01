@@ -7,12 +7,13 @@ AniList is used for three things MAL cannot provide:
   * a second consensus score (averageScore / favourites).
 
 `idMal` on every Media node means no fuzzy title matching is ever needed.
-GraphQL batches 50 anime per request, which more than offsets the 30/min limit.
+A GraphQL page holds 50 anime, which more than offsets the 30/min limit.
 """
 from __future__ import annotations
 
 import logging
 import time
+from collections import deque
 from collections.abc import Iterable
 from typing import Any
 
@@ -25,12 +26,14 @@ log = logging.getLogger(__name__)
 ENDPOINT = "https://graphql.anilist.co"
 # AniList rejects requests without a User-Agent with a bare 403.
 USER_AGENT = "malrec/0.1 (personal recommendation project)"
+PAGE_SIZE = 50          # the most a page may hold
+WINDOW = 60.0           # seconds the server counts requests over
 
 PAGE_QUERY = """
 query ($ids: [Int], $page: Int, $perPage: Int) {
   Page(page: $page, perPage: $perPage) {
     pageInfo { hasNextPage }
-    media(idMal_in: $ids, type: ANIME) {
+    media(idMal_in: $ids, type: ANIME, sort: ID) {
       id idMal
       title { romaji english }
       averageScore meanScore popularity favourites
@@ -71,6 +74,7 @@ class AniListClient:
     def __init__(self, rpm: int | None = None):
         self._min_interval = 60.0 / (rpm or settings().anilist_rpm)
         self._last = 0.0
+        self._sent: deque[float] = deque(maxlen=512)
         self._http = httpx.Client(
             timeout=httpx.Timeout(45.0, connect=10.0),
             headers={"Content-Type": "application/json", "Accept": "application/json",
@@ -91,6 +95,15 @@ class AniListClient:
         if wait > 0:
             time.sleep(wait)
         self._last = time.monotonic()
+        self._sent.append(self._last)
+
+    def _window_left(self, limit: int) -> float:
+        """Seconds until the server counts from zero again, once a window is
+        used up. It counts `limit` requests from the first one on, for WINDOW
+        seconds, and says when that ends only in a 429: the first of the last
+        `limit` requests is the earliest it can have begun."""
+        first = self._sent[max(0, len(self._sent) - limit)] if self._sent else time.monotonic()
+        return max(0.0, first + WINDOW + 1.0 - time.monotonic())
 
     def _adopt_limit(self, headers: httpx.Headers) -> None:
         """Pace at exactly the limit the server reports.
@@ -129,11 +142,11 @@ class AniListClient:
                     continue
                 r.raise_for_status()
                 self._adopt_limit(r.headers)
-                # Even pacing should never exhaust the window; if something else
-                # shares the quota and it does, wait for the documented reset.
+                # Even pacing uses a window up just before it ends. Until
+                # 2027-01 this waited a whole further minute each time, which
+                # doubled the monthly run (39 minutes for 603 requests).
                 if int(r.headers.get("X-RateLimit-Remaining", 99)) <= 0:
-                    reset = float(r.headers.get("X-RateLimit-Reset", 0) or 0)
-                    time.sleep(max(1.0, reset - time.time()) if reset else 60.0)
+                    time.sleep(self._window_left(round(60.0 / self._min_interval)))
                 body = r.json()
                 if body.get("errors"):
                     log.warning("AniList GraphQL errors: %s", body["errors"][:1])
@@ -148,22 +161,28 @@ class AniListClient:
         know about are simply absent. An id missing from an answer that came
         with GraphQL errors is not known to be absent: it goes in `unsure`
         (reset per call), and callers must not stamp it as attempted (audit
-        2026-10-23, ING-10)."""
+        2026-10-23, ING-10).
+
+        A request names up to config.anilist_batch ids and its answer is read
+        page by page: what costs requests is the titles AniList has, not the
+        third of MAL's it has never heard of."""
         ids = list(dict.fromkeys(int(i) for i in mal_ids))
         size = settings().anilist_batch
         out: dict[int, dict] = {}
         self.unsure: set[int] = set()
         for i in range(0, len(ids), size):
             chunk = ids[i:i + size]
-            body = self.gql(PAGE_QUERY, {"ids": chunk, "page": 1, "perPage": size})
-            if body.get("errors"):
-                self.unsure.update(chunk)
-            page = ((body.get("data") or {}).get("Page") or {})
-            for m in page.get("media") or []:
-                if m.get("idMal"):
-                    out[m["idMal"]] = m
-            if i and i % (size * 10) == 0:
-                log.info("anilist %d/%d", i, len(ids))
+            for page_no in range(1, len(chunk) // PAGE_SIZE + 2):
+                body = self.gql(PAGE_QUERY, {"ids": chunk, "page": page_no, "perPage": PAGE_SIZE})
+                page = ((body.get("data") or {}).get("Page") or {})
+                for m in page.get("media") or []:
+                    if m.get("idMal"):
+                        out[m["idMal"]] = m
+                if body.get("errors"):
+                    self.unsure.update(c for c in chunk if c not in out)
+                if (not (page.get("pageInfo") or {}).get("hasNextPage")
+                        or all(c in out for c in chunk)):
+                    break
         return out
 
 

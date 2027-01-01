@@ -52,17 +52,17 @@ def test_one_account_far_up_in_a_long_log_is_not_lost(tmp_path):
 
     s = write(tmp_path, "monthly", {"candidate": 20, "activated": 20, "passed": True},
               "rebuilt user_a", "rebuild of user_b FAILED (continuing)", "rebuilt user_c",
-              "ranker training failed (non-fatal)", {"curve": list(range(500))})
+              "learn-weights failed (non-fatal)", {"curve": list(range(500))})
     assert s["state"] == "partial"
     assert s["did"] == {"candidate": 20, "activated": 20, "rebuilt": 2}
     assert s["problems"] == [{"code": "rebuild", "who": "user_b"},
-                             {"code": "step", "detail": "ranker training"}]
+                             {"code": "step", "detail": "learn-weights"}]
 
 
 def test_a_refused_model_is_no_failure(tmp_path):
     s = write(tmp_path, "monthly", 'anilist refreshed: {"scope":"all","due":30146,"fetched":20308}',
               {"candidate": 19, "prospective": {"status": "failed"}, "passed": False,
-               "reason": "gate failed: the new model would cost accuracy", "kept": 18},
+               "reason": "exam_worse", "kept": 18},
               end="done")                   # as the script ended its runs until 2026-12-26
     assert s["state"] == "ok"
     assert s["did"] == {"candidate": 19, "kept": 18, "anilist": 20308}

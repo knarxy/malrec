@@ -11,11 +11,11 @@ with fair use:
 
 Stages, in dependency order:
 
-    MAL      mal_catalogue   every anime, via /anime/ranking?bypopularity   ~65 req
+    MAL      catalogue       every anime (jobs.sync_catalog)                ~65 req
              cf_discover     usernames from forum topic listings             ~100 req
              cf_lists        those users' public lists                       ~5-6k req
              mal_details     rec graph + relations + stats, real audience    ~several k
-    AniList  anilist_catalogue  tags, staff, stats, relations, 50 per req    ~600 req
+    AniList  anilist_catalogue  tags, staff, stats, relations, 50 per req    ~430 req
 
 The two hosts are rate-limited independently, so `--part mal` and
 `--part anilist` run as separate processes in parallel.
@@ -34,7 +34,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import httpx
 from psycopg.types.json import Jsonb
 
-from ..clients.mal import MalClient, _date, normalise_node
+from ..clients.mal import MalClient, _date
 from ..db import conn, execute, one, query, refresh_franchises, scalar
 from . import store
 
@@ -109,43 +109,6 @@ def _raw_get(mal: MalClient, path: str, params: dict, tries: int = 6) -> tuple[i
                     attempt + 1)
         time.sleep(min(60, 3 * 2 ** attempt))
     return 0, {}
-
-
-# ---------------------------------------------------------- MAL catalogue --
-
-def mal_catalogue(mal: MalClient) -> dict:
-    """Walk /anime/ranking?ranking_type=bypopularity to the end.
-
-    Popularity order reaches every anime anyone has listed, 500 at a time
-    with full metadata, so the whole catalogue is ~65 requests.
-    """
-    st = _state("mal_catalogue")
-    if st["done"]:
-        return {"skipped": "already complete"}
-    offset = int(st["cursor"].get("offset", 0))
-    total = int(st["cursor"].get("total", 0))
-    while True:
-        status, d = _raw_get(mal, "/anime/ranking", {
-            "ranking_type": "bypopularity", "limit": 500, "offset": offset,
-            "nsfw": "true", "fields": "id,title,main_picture,alternative_titles,start_date,"
-            "end_date,synopsis,mean,rank,popularity,num_list_users,num_scoring_users,nsfw,"
-            "genres,media_type,status,num_episodes,start_season,source,"
-            "average_episode_duration,rating,studios"})
-        if status != 200:
-            log.warning("catalogue page at offset %d failed (%s); will resume here", offset, status)
-            _save("mal_catalogue", {"offset": offset, "total": total})
-            return {"total": total, "stopped_at": offset}
-        rows = d.get("data", [])
-        store.upsert_anime([normalise_node(e["node"]) | {"mal_fetched_at": _now()} for e in rows])
-        total += len(rows)
-        offset += 500
-        _save("mal_catalogue", {"offset": offset, "total": total})
-        if offset % 5000 == 0:
-            log.info("catalogue: %d anime stored", total)
-        if len(rows) < 500 or "next" not in d.get("paging", {}):
-            _save("mal_catalogue", {"offset": offset, "total": total}, done=True)
-            log.info("catalogue complete: %d anime", total)
-            return {"total": total}
 
 
 # ----------------------------------------------------------- CF discovery --
@@ -394,7 +357,7 @@ def anilist_catalogue() -> dict:
     ids = [r["mal_id"] for r in query(
         "SELECT mal_id FROM anime WHERE al_fetched_at IS NULL"
         " ORDER BY mal_popularity NULLS LAST")]
-    log.info("anilist: %d anime pending (~%.0f min)", len(ids), math.ceil(len(ids) / 50) / 28)
+    log.info("anilist: %d anime pending (at most %.0f min)", len(ids), math.ceil(len(ids) / 50) / 30)
     return {"fetched": ensure_anilist(ids)}
 
 
@@ -605,8 +568,9 @@ def cf_sample(mal: MalClient, requests: int = 1000, new: int = 25,
 def run(part: str) -> dict:
     out: dict = {}
     if part in ("mal", "all"):
+        from .jobs import sync_catalog
+        out["catalogue"] = sync_catalog()
         with MalClient() as mal:
-            out["mal_catalogue"] = mal_catalogue(mal)
             out["cf_discover"] = cf_discover(mal)
             out["cf_lists"] = cf_lists(mal)
             out["mal_details"] = mal_details(mal)

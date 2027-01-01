@@ -150,9 +150,10 @@ from malrec.recsys import backlog, ltr, next_order, parallel, popularity
 from malrec.recsys import pool as discovery_pool
 from malrec.recsys.cf import CFParams, PopulationModel
 from malrec.recsys.hybrid import fit_stacker, fit_user, split_user, unit_hash
+from malrec.recsys.lists import build_tab
 from malrec.recsys.scorer import HybridScorer
 from malrec.recsys.service import blend_mode, blend_opts
-from malrec.surfaces import AGED, SPECS
+from malrec.surfaces import SPECS
 
 HERE = Path(__file__).resolve().parent / "bench"
 DATA = HERE / "data"
@@ -607,39 +608,18 @@ def year_of(store):
 def ranked(scorer, rows, li, familiar, store, surface: str = "safe_bets",
            taken: frozenset[int] | set[int] = frozenset(), history: list[dict] | None = None,
            long_model=None, cutoff=None):
-    """One tab's build (surfaces.build_surface minus the database): the scored
-    pool (Candidates, best first) and the reranked list. `history` (the list
+    """One tab's build (recsys/lists.py build_tab): the scored pool
+    (Candidates, best first) and the reranked list. `history` (the list
     entries the user model saw) feeds the learned order's taste features and,
-    with `cutoff`, the release-age balance (surfaces.user_age_mix);
-    `long_model` is Safe Bets' every-rating-equal model (safe_bets_memory_mix)."""
-    ref_year = cutoff.year if cutoff is not None else None
-    spec = SPECS[surface]
+    with `cutoff`, the release-age balance; `long_model` is Safe Bets'
+    every-rating-equal model (safe_bets_memory_mix)."""
     if surface == "hidden_gems":
         rows = [r for r in rows if gem(store.rows[r["mal_id"]])]
     if taken:                                   # Discover starts where Safe Bets ends
         rows = [r for r in rows if r["mal_id"] not in taken]
-    ranker = RANKERS.get(surface)
-    learned = (ltr.RankContext(ranker, familiar, profile_of(li, store), len(scorer._scores),
-                               ltr.mix_weight(surface, len(scorer._scores)),
-                               ltr.user_taste(history or [], store),
-                               ltr.age_taste(history or [], store, ref_year)
-                               if ref_year is not None else None, ACTIVITY,
-                               cutoff.timestamp() if cutoff is not None else None)
-               if ranker is not None else None)
-    ages = (rank.age_mix(history or [], year_of(store), ref_year)
-            if ref_year is not None and surface in AGED else None)
-    mix = CFG.safe_bets_memory_mix if long_model is not None else 0.0
-    real = rank.familiar_genres
-    rank.familiar_genres = lambda _uid: familiar
-    try:
-        pool = rank.score_candidates(None, scorer, rows, enrich=False, long_model=long_model,
-                                     mix=mix, learned=learned, **ltr.surface_key(surface),
-                                     **rank.liked_key(surface))
-    finally:
-        rank.familiar_genres = real
-    top = rank.rerank(pool, spec.novelty, spec.diversity_weight, LIMIT,
-                      considered=[], profile=profile_of(li, store), ages=ages)
-    return pool, top
+    return build_tab(scorer, rows, store, surface, LIMIT, listed=li, familiar=familiar,
+                     history=history or [], ranker=RANKERS.get(surface), cutoff=cutoff,
+                     activity=ACTIVITY, long_model=long_model)
 
 
 def safe_bets(pop, stacker, store, sc, im, li, pool_rows, calibration, familiar,
@@ -1083,7 +1063,7 @@ def setup(t0: float | None = None) -> SimpleNamespace:
     for src, dst in frozen("retellings", retellings):
         retells.setdefault(dst, set()).add(src)
     # the tabs show no sequel, so their learned orders do not learn from one
-    # (ltr.train_for_active)
+    # (ltr.train_orders)
     pool_all = [m for m in pool_all if m not in sequels]
     gems_all = [m for m in gems_all if m not in sequels]
     reach = set(pool_all) | set(gems_all)

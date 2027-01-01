@@ -79,6 +79,7 @@ Shipped:
 | 11-08 | one discovery tab, every 3rd slot from Hidden Gems | recall@50 +.010 to +.026 over Discover alone |
 | 12-05 | Safe Bets halfway toward the prediction; Discover's novelty 2.0; Hidden Gems without a learned order | `results_liked_2026-12-05.txt` |
 | 12-23 | every setting measured again on the renewed sample; Hidden Gems' novelty 3.0 | lesser-known titles in Discover +1 to +2 % (`results_tune_2026-12-22.txt`) |
+| 2027-01-01 | each learned order the mean of three rankers, every user's random draws their own, all held-out lists instead of the first 2,400 | finds the same; two trainings a tenth of their users apart share 87 instead of 73 % of Discover's top 10, 96 instead of 92 % of Safe Bets' (`results_members_2027-01-01.txt`) |
 
 Tried and not shipped:
 
@@ -151,8 +152,15 @@ In the order of what they may be worth to a user (audit and measurements of
    lists in two months, nobody's read again, no exam for a new model. Since then
    the forum is read every night. The first model with the renewed lists (12-23)
    predicts the accounts' own newest ratings better (.554 -> .569, 13 of 16) and
-   unseen lists by a hair (.5712 -> .5726); the first exam comes with the next
-   monthly fit.
+   unseen lists by a hair (.5712 -> .5726); one fitted nine
+   days and 192 new lists later is as good again (.5345 -> .5345 on people
+   neither knew).
+   Nor did training the learned orders anew show a gain then: the share of later
+   liked titles in the two tabs' first 50 went .534 -> .527 with the new model and
+   the old orders and -> .518 with new orders too, -.016 +- .015 in all on 107 lists
+   (2027-01-01). On so few lists a gain below three points does not show.
+   They are trained every month because an order belongs to its model, and the
+   exam looks at both.
 2. **Whether Discover should avoid what may be disliked.** With disliked and
    dropped titles no worse than unseen ones it finds 8 % more, with 15 % more bad
    picks; counted twice as hard, or with the drops that carry no score, it finds

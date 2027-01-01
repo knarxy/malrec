@@ -28,7 +28,7 @@ import numpy as np
 
 from ..config import settings
 from .backlog import backlog
-from .hybrid import Example, fit_user, recency_weight, split_user, unit_hash
+from .hybrid import Example, fit_user, recency_weight, split_user, unit_hash, user_rng
 
 if TYPE_CHECKING:
     from .cf import PopulationModel
@@ -86,6 +86,7 @@ LGBM: dict[str, Any] = {
     # (2026-11-15, experiments/exp_speed.py)
     "deterministic": True, "force_col_wise": True}
 LONG_FIT_TREES, LONG_FIT_PATIENCE = 2000, 100       # config.ranker_long_fit
+FOLDS = 5                       # a ranker stops early on one fold of the users
 # Weighted labels (_labels): gains are carried as integer labels in
 # LABEL_STEPS-ths of a point (LightGBM's lambdarank takes no per-row weight).
 LABEL_STEPS = 4
@@ -118,7 +119,8 @@ FINGERPRINT_SETTINGS = (
     "blend_lam_min", "blend_holdout", "blend_criterion",
     "disagreement_scale", "ranker_age_balance", "ranker_dislike_gain", "ranker_signal_features",
     "ranker_aired_only", "ranker_time_features", "ranker_train_window_days",
-    "ranker_train_windows", "ranker_long_fit", "ranker_skip_backlog", "ranker_unscored_drops")
+    "ranker_train_windows", "ranker_long_fit", "ranker_skip_backlog", "ranker_unscored_drops",
+    "ranker_members")
 # Settings added after rankers were stored, with the value that leaves the
 # key as it was: at that value they stay out of the fingerprint, so adding one
 # does not retire every stored ranker.
@@ -129,7 +131,8 @@ FINGERPRINT_NEUTRAL = {"blend_lam_min": 0.0,
                        "ranker_signal_features": "", "ranker_aired_only": False,
                        "ranker_time_features": False, "ranker_train_window_days": 0,
                        "ranker_train_windows": 1, "ranker_long_fit": False,
-                       "ranker_skip_backlog": 0, "ranker_unscored_drops": False}
+                       "ranker_skip_backlog": 0, "ranker_unscored_drops": False,
+                       "ranker_members": 1}
 # Settings removed on 2026-12-22, at the value they always had: in the
 # fingerprint so that the rankers stored before stay valid. Can go with any
 # change that retrains them anyway.
@@ -267,28 +270,31 @@ def _z(v: np.ndarray) -> np.ndarray:
 
 @dataclass
 class OrderRanker:
-    model_str: str                 # LightGBM's text format
+    """Fitted rankers of the same queries (config.ranker_members), read as
+    their mean."""
+    models: list[str]              # LightGBM's text format
     meta: dict
-    _booster: Any = field(default=None, repr=False, compare=False)
+    _boosters: Any = field(default=None, repr=False, compare=False)
 
     def predict(self, X: np.ndarray) -> np.ndarray:
-        if self._booster is None:
+        if self._boosters is None:
             import lightgbm as lgb
-            self._booster = lgb.Booster(model_str=self.model_str)
+            self._boosters = [lgb.Booster(model_str=m) for m in self.models]
         # one thread: the same scores (each row is its own), a few hundred rows
         # at a time anyway, and no OpenMP team - which a forked process (the
         # benchmark's evaluation, recsys/parallel.py) could hang in
-        return np.asarray(self._booster.predict(X, num_threads=1), dtype=float)
+        return np.mean([b.predict(X, num_threads=1) for b in self._boosters], axis=0)
 
     def dumps(self) -> bytes:
         buf = io.BytesIO()
-        pickle.dump({"model_str": self.model_str, "meta": self.meta}, buf)
+        # model_str: what the code before 2027-01 reads, should a deploy roll back
+        pickle.dump({"models": self.models, "model_str": self.models[0], "meta": self.meta}, buf)
         return buf.getvalue()
 
     @staticmethod
     def loads(blob: bytes) -> OrderRanker:
         d = pickle.loads(blob)
-        return OrderRanker(d["model_str"], d["meta"])
+        return OrderRanker(d.get("models") or [d["model_str"]], d["meta"])
 
 
 @dataclass
@@ -698,13 +704,14 @@ def train_tabs(pop: PopulationModel, stacker, store: ItemStore,
         qs[tab] = _Queries(pool, taken_pool, surface_key(tab), age_balance(tab))
     candidates = {m for q in qs.values() for m in (*q.pool, *(q.taken_pool or ()))}
     years = {m: (store.rows.get(m) or {}).get("season_year") for m in candidates}
-    rng = np.random.default_rng(seed + 11)
-    # Every random draw is made here, in the serial order; the queries are
+    # Every random draw is made here, from a stream of the user's own, so a
+    # list that changes, joins or leaves moves nobody else's queries; they are
     # built by _tab_queries, on config.train_workers processes
     # (recsys/parallel.py), and taken in this order - the same rankers on
     # any number of them.
     work: list[_Query] = []
     for u in sorted(users):
+        rng = user_rng("ranker", seed, u)
         es = users[u]
         # what the user logged in bulk is no label but a title they knew and did
         # not go on to watch (recsys/backlog.py, config.ranker_skip_backlog)
@@ -856,55 +863,64 @@ def _tab_queries(s: _TabState, w: _Query) -> list | None:
         if y.min() == y.max():
             out.append(None)
             continue
-        out.append(("ok", X, y,
+        # single precision: half the memory, and more digits than the bins read
+        out.append(("ok", X.astype(np.float32), y,
                     sum(1 for k in order if w.test.get(ids[k], 0) >= max(w.mean, 7.0))))
     return out
 
 
+def fold(u: int) -> int:
+    """The fifth of the training users `u` belongs to, whoever else there is."""
+    return int(unit_hash("fold", u) * FOLDS)
+
+
 def _fit_ranker(q: _Queries, surface: str, names: tuple[str, ...], dislike: float,
                 t0: float) -> OrderRanker:
-    """LightGBM's lambdarank on one tab's queries, a fifth of the users kept
-    for early stopping."""
+    """LightGBM's lambdarank on one tab's queries: config.ranker_members
+    rankers, each with another fifth of the users kept for early stopping."""
     import lightgbm as lgb
     n_queries, n_cands = len(q.groups), sum(q.groups)
     log.info("order ranker (%s): %d queries, %d candidates, %d positives, %d without "
              "scorable titles [%.0fs]", surface, n_queries, n_cands, q.n_pos, q.n_empty,
              time.time() - t0)
     users_q = sorted(set(q.qusers))
-    val_u = set(users_q[::5])
-    tr = [k for k, u in enumerate(q.qusers) if u not in val_u]
-    va = [k for k, u in enumerate(q.qusers) if u in val_u]
-
-    def take(idx):
-        return (np.vstack([q.Xs[k] for k in idx]), np.concatenate([q.ys[k] for k in idx]),
-                [q.groups[k] for k in idx])
-    Xt, yt, gt = take(tr)
-    Xv, yv, gv = take(va)
-    q.Xs.clear()            # half a gigabyte a tab at production size
     params = dict(LGBM)
+    rounds = params.pop("n_estimators")
     long_fit = settings().ranker_long_fit
     if long_fit:
-        params["n_estimators"] = LONG_FIT_TREES
+        rounds = LONG_FIT_TREES
+    params["eval_at"] = [50] if long_fit else [10, 50]
     if q.age_p > 0:
         params["label_gain"] = [k / LABEL_STEPS for k in range(MAX_LABEL + 1)]
     elif dislike > 0:
         params["label_gain"] = [0.0, dislike, 1.0 + dislike, 3.0 + dislike]
-    ranker = lgb.LGBMRanker(**params)
-    ranker.fit(Xt, yt, group=gt, eval_set=[(Xv, yv)], eval_group=[gv],
-               eval_at=[50] if long_fit else [10, 50],
-               callbacks=[lgb.early_stopping(LONG_FIT_PATIENCE if long_fit else 50,
-                                             verbose=False)])
-    log.info("order ranker (%s): %d trees", surface, int(ranker.best_iteration_ or 0))
-    gain = ranker.booster_.feature_importance("gain")
-    tot = float(gain.sum()) or 1.0
+    # binned once (a byte a value; the raw half gigabyte a tab goes at once),
+    # every member reads its users' rows of it
+    X = np.vstack(q.Xs)
+    q.Xs.clear()
+    data = lgb.Dataset(X, label=np.concatenate(q.ys), group=q.groups, params=params).construct()
+    del X
+    query_of = np.repeat(np.arange(n_queries), q.groups)
+    models, trees, gains = [], [], []
+    for k in range(max(1, settings().ranker_members)):
+        val_u = {u for u in users_q if fold(u) == k % FOLDS}
+        held = np.array([u in val_u for u in q.qusers])[query_of]
+        b = lgb.train(params | {"seed": k}, data.subset(np.flatnonzero(~held).tolist()), rounds,
+                      valid_sets=[data.subset(np.flatnonzero(held).tolist())],
+                      callbacks=[lgb.early_stopping(LONG_FIT_PATIENCE if long_fit else 50,
+                                                    verbose=False)])
+        models.append(b.model_to_string(num_iteration=b.best_iteration))
+        trees.append(int(b.best_iteration or 0))
+        gain = b.feature_importance("gain")
+        gains.append(gain / (float(gain.sum()) or 1.0))
+    log.info("order ranker (%s): %s trees [%.0fs]", surface, trees, time.time() - t0)
     meta = {"users": len(users_q), "queries": n_queries, "candidates": n_cands,
-            "positives": q.n_pos, "trees": int(ranker.best_iteration_ or 0),
-            "gain": {n: round(float(v) / tot, 4) for n, v in zip(names, gain)},
+            "positives": q.n_pos, "trees": trees,
+            "gain": {n: round(float(v), 4) for n, v in zip(names, np.mean(gains, axis=0))},
             "features": list(names), "settings": fingerprint(), "surface": surface,
             "age_balance": q.age_p, "dislike_gain": dislike,
             "seconds": round(time.time() - t0, 1)}
-    return OrderRanker(ranker.booster_.model_to_string(num_iteration=ranker.best_iteration_),
-                       meta)
+    return OrderRanker(models, meta)
 
 
 def _row(store: ItemStore, m: int) -> dict:
@@ -925,22 +941,33 @@ _cache: dict[str, tuple[int, OrderRanker]] = {}      # surface -> (id, ranker)
 _missing_warned: set[str] = set()                    # tabs context_for has warned about
 
 
-def stacker_lists(max_users: int = 2400) -> dict[int, list[dict]]:
-    """The active population model's stacker users (the role hash of
-    service.fit_global) with whole lists, at most `max_users`."""
-    from ..db import query
-    ids = [r["id"] for r in query(
-        "SELECT id FROM cf_user WHERE state='done' AND n_scored >= 20 ORDER BY id")]
-    ids = [u for u in ids if unit_hash("role", 0, u) < 0.15][:max_users]
+def sample_lists(ids: list[int]) -> dict[int, list[dict]]:
+    """Whole lists of sampled users (cf_user ids): mal_id, score, status, at.
+    Streamed, each status one string: the answer held whole beside them took
+    a gigabyte more, which the training kept to its end."""
+    import sys
+
+    from ..db import stream
     out: dict[int, list[dict]] = {u: [] for u in ids}
-    for r in query("""
+    for u, m, score, status, at in stream("""
             SELECT r.user_id, r.mal_id, r.score, r.status,
                    coalesce(r.finished_at::timestamptz, r.updated_at) AS at
               FROM cf_rating r WHERE r.user_id = ANY(%s) AND r.updated_at IS NOT NULL
              ORDER BY r.user_id, 5, r.mal_id""", (ids,)):
-        out[r["user_id"]].append({"mal_id": r["mal_id"], "score": r["score"],
-                                  "status": r["status"], "at": r["at"]})
+        out[u].append({"mal_id": m, "score": score, "status": sys.intern(status), "at": at})
     return out
+
+
+def stacker_lists(max_users: int | None = None, exclude: frozenset[int] | set[int] = frozenset()
+                  ) -> dict[int, list[dict]]:
+    """The stacker users (the role hash of service.fit_global) with whole
+    lists, less `exclude` (a model's exam people), at most `max_users`. All of
+    them since 2027-01: the first 2,400 by id left out the 373 newest."""
+    from ..db import query
+    ids = [r["id"] for r in query(
+        "SELECT id FROM cf_user WHERE state='done' AND n_scored >= 20 ORDER BY id")]
+    return sample_lists([u for u in ids if u not in exclude
+                         and unit_hash("role", 0, u) < 0.15][:max_users])
 
 
 def surface_pool(store: ItemStore, derived: frozenset[int] | set[int], surface: str) -> list[int]:
@@ -960,33 +987,70 @@ def surface_pool(store: ItemStore, derived: frozenset[int] | set[int], surface: 
     return out
 
 
-def train_for_active(max_users: int = 2400, surfaces: tuple[str, ...] = ("safe_bets",)
-                     ) -> list[dict]:
-    """Train rankers for the active population model's `surfaces` and store
-    them, in one pass (train_tabs)."""
-    from ..db import one, query
+def learned_tabs() -> list[str]:
+    """The tabs a population model needs learned orders for: Safe Bets' (kept
+    ready whatever its weight), every one switched on, and Up Next's
+    (recsys/next_order.py)."""
+    tabs = sorted({"safe_bets", *enabled_surfaces()}, key=list(SURFACES).index)
+    return tabs + (["next_up"] if settings().next_up_order == "learned" else [])
+
+
+def train_orders(gid: int | None = None, tabs: list[str] | None = None,
+                 max_users: int | None = None) -> list[dict]:
+    """Train the learned orders of `tabs` (learned_tabs()) for population
+    model `gid`, active or not (None: the active one), on its stacker users,
+    and store them: the discovery tabs' in one pass (train_tabs), then Up
+    Next's, either in a process of its own (parallel.apart)."""
+    from ..db import one
+    from . import parallel
+    if gid is None:
+        row = one("SELECT id FROM global_model WHERE active")
+        if row is None:
+            raise RuntimeError("no active population model")
+        gid = int(row["id"])
+    tabs = learned_tabs() if tabs is None else tabs
+    out: list[dict] = []
+    if surfaces := [t for t in tabs if t != "next_up"]:
+        out += parallel.apart(_train_surfaces, gid, surfaces, max_users)
+    if "next_up" in tabs:
+        out.append(parallel.apart(_train_next_up, gid, max_users))
+    return out
+
+
+def _model_and_lists(gid: int, max_users: int | None) -> tuple[Any, dict[int, list[dict]]]:
+    """Population model `gid` and the lists its orders learn from: who the
+    model left out for its exam (meta exam_ids) is left out here too."""
+    from ..db import require_one
+    from .service import load_global
+    meta = require_one("SELECT meta FROM global_model WHERE id=%s", (gid,))["meta"]
+    return load_global(gid), stacker_lists(max_users, frozenset(meta.get("exam_ids") or ()))
+
+
+def _train_surfaces(gid: int, surfaces: list[str], max_users: int | None) -> list[dict]:
+    from ..db import query
     from ..surfaces import derived_ids, sequel_ids
-    from .service import active_global, item_store
-    row = one("SELECT id FROM global_model WHERE active")
-    gm = active_global()
-    if row is None or gm is None:
-        raise RuntimeError("no active population model")
+    from .service import item_store
+    gm, users = _model_and_lists(gid, max_users)
     store = item_store()
-    users = stacker_lists(max_users)
     # what the tabs never show is no candidate to learn from: side stories,
     # recaps and, since 2026-11-06, every sequel (surfaces.known_story_ids) -
     # a third of the titles people went on to like, with the high MAL score
     # and co-occurrence of a story they already follow
     derived = derived_ids() | sequel_ids()
-    tabs = {s: (surface_pool(store, derived, s),
-                safe_bets_pool(store, derived) if s == "discover" else None) for s in surfaces}
-    started = {r["mal_id"]: r["start_date"]
-               for r in query("SELECT mal_id, start_date FROM anime WHERE start_date IS NOT NULL")}
+    pools = {s: (surface_pool(store, derived, s),
+                 safe_bets_pool(store, derived) if s == "discover" else None)
+             for s in surfaces}
+    started = {r["mal_id"]: r["start_date"] for r in query(
+        "SELECT mal_id, start_date FROM anime WHERE start_date IS NOT NULL")}
     activity = sample_activity() if settings().ranker_time_features else None
-    windows = train_windows(dt.datetime.now(dt.UTC))
-    return [_store_ranker(row["id"], s, r) for s, r in train_tabs(
-        gm.pop, gm.stacker, store, tabs, users, started=started, activity=activity,
-        windows=windows).items()]
+    return [_store_ranker(gid, s, r) for s, r in train_tabs(
+        gm.pop, gm.stacker, store, pools, users, started=started, activity=activity,
+        windows=train_windows(dt.datetime.now(dt.UTC))).items()]
+
+
+def _train_next_up(gid: int, max_users: int | None) -> dict:
+    from . import next_order
+    return next_order.train(gid, *_model_and_lists(gid, max_users))
 
 
 def _store_ranker(gid: int, surface: str, ranker: OrderRanker) -> dict:
@@ -1014,10 +1078,35 @@ _CURRENT = """SELECT id FROM order_ranker WHERE global_model_id =
                ORDER BY id DESC LIMIT 1"""
 
 
+def stored_orders(gid: int) -> dict[str, OrderRanker]:
+    """The discovery tabs' learned orders a list built with population model
+    `gid` would be ordered by: the switched-on tabs' newest under the current
+    ranking settings. A tab without one has its hand-built order."""
+    from ..db import one
+    out = {}
+    for tab in enabled_surfaces():
+        r = one("SELECT artifact FROM order_ranker WHERE global_model_id = %s"
+                " AND meta->>'settings' = %s AND surface = %s ORDER BY id DESC LIMIT 1",
+                (gid, fingerprint(), tab))
+        if r is not None:
+            out[tab] = OrderRanker.loads(bytes(r["artifact"]))
+    return out
+
+
 def enabled_surfaces() -> list[str]:
     """The tabs whose learned order is switched on."""
     cfg = settings()
     return [s for s, k in SURFACES.items() if getattr(cfg, k) > 0]
+
+
+def missing_orders(gid: int) -> list[str]:
+    """The tabs of learned_tabs() population model `gid` has no order for
+    under the current ranking settings."""
+    from ..db import query
+    have = {r["surface"] for r in query(
+        "SELECT DISTINCT surface FROM order_ranker WHERE global_model_id = %s"
+        " AND meta->>'settings' = %s", (gid, fingerprint()))}
+    return [t for t in learned_tabs() if t not in have]
 
 
 def has_ranker(surface: str = "safe_bets") -> bool:

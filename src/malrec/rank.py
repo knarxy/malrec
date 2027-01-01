@@ -156,13 +156,14 @@ def score_candidates(user_id: int | None, model: Model, rows: list[dict],
                      pop_prior: float = 0.0,
                      learned: RankContext | None = None,
                      risk_scale: float = 1.0, liked: float = 0.0,
-                     liked_pool: int = 0) -> list[Candidate]:
+                     liked_pool: int = 0, familiar: set[str] | None = None) -> list[Candidate]:
     """Predict for every eligible candidate, then keep the best `shortlist`.
 
     Scoring happens in two passes so that nothing is fetched speculatively:
     a cheap pass ranks everything on data already held, then only the
     resulting shortlist is enriched from AniList and rescored. A pool of
     several thousand therefore costs ~10 batched requests, not thousands.
+    `familiar` (order_terms) is for a list that is no stored user's.
     """
     if not rows:
         return []
@@ -173,7 +174,7 @@ def score_candidates(user_id: int | None, model: Model, rows: list[dict],
     from .recsys.scorer import HybridScorer
     if isinstance(model, HybridScorer):
         return _score_hybrid(model, rows, n, enrich, long_model, mix, pop_prior, user_id,
-                             learned, risk_scale, liked, liked_pool)
+                             learned, risk_scale, liked, liked_pool, familiar)
     if user_id is None:
         raise ValueError("the legacy per-user model scores a stored user only")
 
@@ -381,12 +382,12 @@ def _score_hybrid(model, rows: list[dict], n: int, enrich: bool,
                   user_id: int | None = None,
                   learned: RankContext | None = None,
                   risk_scale: float = 1.0, liked: float = 0.0,
-                  liked_pool: int = 0) -> list[Candidate]:
+                  liked_pool: int = 0, familiar: set[str] | None = None) -> list[Candidate]:
     """The whole eligible pool is scored in one vectorised pass; the item
     store already holds every candidate's features, so nothing is fetched
     except AniList data for the rare shortlisted title that still lacks it."""
-    t = order_terms(model, rows, long_model, mix, pop_prior, user_id, learned,
-                    risk_scale=risk_scale, liked=liked, liked_pool=liked_pool)
+    t = order_terms(model, rows, long_model, mix, pop_prior, user_id, learned, familiar,
+                    risk_scale, liked, liked_pool)
     raw, ok, z, rel, key = t.raw, t.ok, t.z, t.rel, t.key
     pop_part, risk, lam = t.pop, t.risk, t.lam
     # the learned shift rides in the bonus, so rerank and a filtered read
