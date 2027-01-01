@@ -12,7 +12,7 @@ updates:
       base-images: {patterns: ["*"]}
     ignore:
       # nginx's odd minor versions are its development line; malrec follows the stable one
-      - {dependency-name: "*nginx", versions: ["1.31.x"]}
+      - {dependency-name: "*nginx", versions: [">= 1.31, < 1.32"]}
   - package-ecosystem: docker-compose
     directory: "/"
     schedule: {interval: weekly, day: monday, time: "06:00", timezone: Europe/Berlin}
