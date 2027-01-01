@@ -9,7 +9,7 @@ COPY public ./public
 RUN npm run build
 
 # --- serve ---------------------------------------------------------------
-FROM docker.io/library/nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+FROM docker.io/library/nginx:1.31.0-alpine@sha256:2f07d83bf561b506400dc183b1b2003803e39efbd22451f848adaba14d28c7c7
 # Alpine's fixes up to this day; a new date takes the newer ones in (the layer
 # is cached otherwise). The daily scan builds without them, or it would read
 # fixes that are not served yet (.github/workflows/vulnerabilities.yml)
