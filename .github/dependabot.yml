@@ -10,6 +10,9 @@ updates:
     schedule: {interval: weekly, day: monday, time: "06:00", timezone: Europe/Berlin}
     groups:
       base-images: {patterns: ["*"]}
+    ignore:
+      # nginx's odd minor versions are its development line; malrec follows the stable one
+      - {dependency-name: "*nginx", versions: ["1.31.x"]}
   - package-ecosystem: docker-compose
     directory: "/"
     schedule: {interval: weekly, day: monday, time: "06:00", timezone: Europe/Berlin}
@@ -17,7 +20,10 @@ updates:
     directory: /app
     schedule: {interval: monthly}
     groups:
-      npm: {patterns: ["*"], update-types: [minor, patch]}
+      npm: {patterns: ["*"]}
+    ignore:
+      # a new major is a decision, not maintenance; a security fix comes all the same
+      - {dependency-name: "*", update-types: ["version-update:semver-major"]}
   - package-ecosystem: github-actions
     directory: "/"
     schedule: {interval: monthly}
