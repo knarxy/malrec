@@ -1,4 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import {
+  Activity, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
+  ViewTransition, type ReactNode,
+} from 'react'
 import {
   api, ApiError, SIGNED_OUT, type AuthState, type Filters, type OnboardStatus,
   type Prefs, type Profile, type Recommendation, type Surface,
@@ -38,6 +41,7 @@ function requestedUser(): string | null {
 }
 
 const QUIZ_MAX_SCORED = 60
+const LIST_KEEP_MS = 10 * 60_000
 const AUTH_ERRORS = ['access_denied', 'cancelled', 'expired', 'profile', 'blocked']
 
 /** Reads ?auth_error= left by the OAuth callback and removes it from the URL. */
@@ -334,8 +338,11 @@ function Main({ lang, setLangState }: { lang: Lang; setLangState: (l: Lang) => v
 
   const [surfaces, setSurfaces] = useState<Surface[]>([])
   const [active, setActive] = useState('safe_bets')
-  const [items, setItems] = useState<Recommendation[] | null>(null)
-  const [note, setNote] = useState('')
+  // every tab opened so far, kept as it was left (<Activity> below); loaded:
+  // what each one's list was read for, and when
+  const [lists, setLists] = useState<Record<string, { items: Recommendation[]; note: string }>>({})
+  const loaded = useRef<Record<string, { key: string; at: number }>>({})
+  const [loading, setLoading] = useState(false)
   const [profile, setProfile] = useState<Profile | null>(null)
   // the open details; a title opened from another's lies over them, so the way
   // back finds them as they were left. from: a tab (undefined), 'search', ...
@@ -374,13 +381,15 @@ function Main({ lang, setLangState }: { lang: Lang; setLangState: (l: Lang) => v
   useEffect(() => {
     if (isOwn && ready) track({ kind: 'tab_view', surface: active })
   }, [isOwn, ready, active])
+  const listsAt = useRef(0)          // how far down the lists were when the profile opened
   const openProfile = useCallback(() => {
+    listsAt.current = window.scrollY
     if (window.location.hash !== '#profile') {
       window.history.pushState(null, '', `${window.location.pathname}${window.location.search}#profile`)
     }
     setPage('profile')
-    window.scrollTo(0, 0)
   }, [])
+  useLayoutEffect(() => { window.scrollTo(0, page === 'profile' ? 0 : listsAt.current) }, [page])
   const closeProfile = useCallback(() => {
     if (window.location.hash === '#profile') window.history.back()
     else setPage('lists')
@@ -492,15 +501,23 @@ function Main({ lang, setLangState }: { lang: Lang; setLangState: (l: Lang) => v
     watchRefresh(t('Updating your recommendations…'))
   }, [watchRefresh, t])
 
+  // a title planned or dismissed here changes the other tabs' lists: read
+  // again when they are next opened. This one stays, with its "Undo"
+  const onTouched = useCallback(() => {
+    for (const s of Object.keys(loaded.current)) if (s !== active) loaded.current[s].key = ''
+  }, [active])
   const onStatus = useCallback((id: number, list_status: string | null, list_score: number) => {
-    setItems((cur) => cur && cur.map((it) => (it.mal_id === id ? { ...it, list_status, list_score } : it)))
-  }, [])
+    setLists((cur) => Object.fromEntries(Object.entries(cur).map(([s, l]) => [s, {
+      ...l, items: l.items.map((it) => (it.mal_id === id ? { ...it, list_status, list_score } : it)),
+    }])))
+    onTouched()
+  }, [onTouched])
 
   const signedOut = useCallback(() => {
     window.clearInterval(pollRef.current)
     setRefresh(null)
     setAuth({ signed_in: false }); setUser(null); setReady(false); setStatus(null)
-    setItems(null); setProfile(null)
+    setLists({}); loaded.current = {}; setProfile(null)
   }, [])
 
   const logout = useCallback(async () => {
@@ -548,18 +565,34 @@ function Main({ lang, setLangState }: { lang: Lang; setLangState: (l: Lang) => v
     api.profile(user).then(setProfile).catch(() => {})
   }, [user, ready])
 
-  // Load whichever surface is selected, narrowed by the filters.
+  // Load the open tab's list, narrowed by its filters. Back on a tab, it is
+  // read again only if something changed it meanwhile or it has got old; the
+  // new list then takes the old one's place, each card moving to its new one.
+  // Behind a drawer that waits until it is closed: a rating given there is to
+  // be seen at work, and moving cards would be drawn over the drawer.
   const filterKey = JSON.stringify(filters)
+  const wanted = `${user}|${reloadKey}|${filterKey}`
+  const covered = details.length > 0 || quiz || together || tag !== null
   useEffect(() => {
     if (!user || !ready) return
-    let alive = true
-    setItems(null)
     setError(null)
+    const had = loaded.current[active]
+    if (had && (covered || (had.key === wanted && Date.now() - had.at < LIST_KEEP_MS))) return
+    let alive = true
+    setLoading(true)
     api.recommendations(user, active, 40, JSON.parse(filterKey))
-      .then((r) => { if (alive) { setItems(r.items); setNote(r.description) } })
+      .then((r) => {
+        if (!alive) return
+        loaded.current[active] = { key: wanted, at: Date.now() }
+        const show = () => setLists((cur) => ({ ...cur, [active]: { items: r.items, note: r.description } }))
+        if (had) startTransition(show)
+        else show()
+      })
       .catch((e) => alive && setError(e instanceof ApiError ? e.message : t('Failed to load')))
-    return () => { alive = false }
-  }, [user, ready, active, filterKey, reloadKey, t])
+      .finally(() => alive && setLoading(false))
+    return () => { alive = false; setLoading(false) }
+  }, [user, ready, active, filterKey, wanted, covered, t])
+  const list = lists[active]
 
   if (auth === null && offline) {
     return (
@@ -661,9 +694,8 @@ function Main({ lang, setLangState }: { lang: Lang; setLangState: (l: Lang) => v
       </header>
 
       <main className="wrap">
-        {page === 'profile' ? (
-          <ProfilePage user={user} own={isOwn} onBack={closeProfile} />
-        ) : (<>
+        {page === 'profile' && <ProfilePage user={user} own={isOwn} onBack={closeProfile} />}
+        <Activity mode={page === 'profile' ? 'hidden' : 'visible'}>
         <nav className="tabs" role="tablist">
           {surfaces.map((s) => (
             <button
@@ -710,14 +742,14 @@ function Main({ lang, setLangState }: { lang: Lang; setLangState: (l: Lang) => v
         )}
         <div className="surface-head">
           <h1 className="sr-only">{t(`tab.${active}`)}</h1>
-          <p className="surface-note">{lang === 'en' ? note : t(`desc.${active}`)}</p>
+          <p className="surface-note">{lang === 'en' ? list?.note : t(`desc.${active}`)}</p>
           <ReasonLegend />
           <Controls surface={active} filters={saved} onFilters={(f) => savePrefs({ filters: f })} />
         </div>
 
         {error && <div className="error">{error}</div>}
-        {items === null && !error && <Skeletons />}
-        {items?.length === 0 && (
+        {!list && !error && <Skeletons />}
+        {list?.items.length === 0 && (
           <p className="empty">
             {Object.keys(filters).length > 0 ? t('empty.filtered')
               : active === 'next_up' ? t('empty.next_up')
@@ -726,23 +758,27 @@ function Main({ lang, setLangState }: { lang: Lang; setLangState: (l: Lang) => v
               : `${t('Nothing here yet.')} ${t('Try another tab.')}`}
           </p>
         )}
-        {items && items.length > 0 && (
-          <div className="grid">
-            {items.map((it) => (
-              <Card
-                key={it.mal_id}
-                item={it}
-                surface={active}
-                user={user}
-                onOpen={openDetail}
-                canQueue={isOwn}
-                onRated={onRated}
-                onStatus={onStatus}
-              />
-            ))}
-          </div>
-        )}
-        </>)}
+        {Object.entries(lists).map(([name, { items }]) => (
+          <Activity key={name} mode={name === active ? 'visible' : 'hidden'}>
+            <div className="grid" aria-busy={loading}>
+              {items.map((it) => (
+                <ViewTransition key={it.mal_id}>
+                  <Card
+                    item={it}
+                    surface={name}
+                    user={user}
+                    onOpen={openDetail}
+                    canQueue={isOwn}
+                    onRated={onRated}
+                    onStatus={onStatus}
+                    onTouched={onTouched}
+                  />
+                </ViewTransition>
+              ))}
+            </div>
+          </Activity>
+        ))}
+        </Activity>
       </main>
 
       {tag && (

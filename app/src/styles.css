@@ -398,6 +398,8 @@ img.avatar { object-fit: cover; background: var(--surface-2); }
   display: flex; flex-direction: column; min-width: 0;
 }
 .card.dismissed { opacity: .4; }
+/* an old list while its new one is on the way, only if that takes a moment */
+.grid[aria-busy="true"] { opacity: .5; transition: opacity .2s .4s; }
 .card.rated { border-color: var(--accent); }
 
 .card-head {
@@ -593,6 +595,20 @@ img.avatar { object-fit: cover; background: var(--surface-2); }
 .drawer-close .icon:hover { color: var(--text); background: var(--surface-2); border-color: transparent; }
 button.drawer-back {
   display: inline-flex; align-items: center; gap: 4px; min-height: 32px; padding: 0; margin: -8px 0 10px;
+}
+
+/* ---------------------------------------------------------------- motion */
+
+/* cards to their new place after a rating or a filter (App.tsx), a drawer from
+   its edge and back (drawer.tsx): short, and none of it for who asked the
+   system for less motion. The bar at the top has a name of its own so that
+   moving cards pass under it, not over it. */
+.topbar { view-transition-name: topbar; }
+::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) {
+  animation-duration: .34s; animation-timing-function: cubic-bezier(.2, 0, 0, 1);
+}
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none !important; }
 }
 
 /* ------------------------------------------------------- a title's details */

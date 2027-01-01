@@ -80,7 +80,7 @@ export function compact(n: number, lang: string): string {
 }
 
 export function Card({
-  item, surface, user, onOpen, canQueue, onRated, onStatus,
+  item, surface, user, onOpen, canQueue, onRated, onStatus, onTouched,
 }: {
   item: Recommendation
   surface: string
@@ -92,6 +92,8 @@ export function Card({
   onRated: (mal_id: number) => void
   /** its list status or score changed: its details show the same */
   onStatus: (mal_id: number, status: string | null, score: number) => void
+  /** dismissed or taken back: the other tabs' lists are no longer right */
+  onTouched: () => void
 }) {
   const { t, label, lang } = useI18n()
   const season = useSeason()
@@ -125,6 +127,7 @@ export function Card({
         await api.feedback(user, item.mal_id, 'not_interested', surface)
         setDismissed(true)
       }
+      onTouched()
     } finally {
       setBusy(false)
     }
