@@ -565,10 +565,13 @@ img.avatar { object-fit: cover; background: var(--surface-2); }
 /* ---------------------------------------------------------------- drawer */
 
 /* a native modal dialog over the whole page (drawer.tsx) with the panel at its
-   right; one opened from another lies over it without dimming the page twice */
+   right; one opened from another lies over it without dimming the page twice.
+   clip, not hidden: hidden can still be scrolled by the browser, and Safari
+   (every browser on an iPhone) did so to bring the focus into view while the
+   panel was still outside - it came in from the left and jumped */
 .drawer-bg {
   position: fixed; inset: 0; width: 100%; height: 100%; max-width: none; max-height: none;
-  margin: 0; border: 0; padding: 0; color: inherit; background: none; overflow: hidden;
+  margin: 0; border: 0; padding: 0; color: inherit; background: none; overflow: clip;
 }
 .drawer-bg[open] { display: flex; justify-content: flex-end; }
 .drawer-bg::backdrop { background: none; }
