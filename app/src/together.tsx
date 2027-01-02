@@ -3,7 +3,7 @@
 // list or ratings.
 import { useCallback, useEffect, useState } from 'react'
 import { api, ApiError, type Pair, type TogetherItem } from './api'
-import { Drawer } from './drawer'
+import { atRest, Drawer } from './drawer'
 import { useI18n } from './i18n'
 
 const LINK_KEY = 'malrec.together'
@@ -43,13 +43,13 @@ export function Together({ onClose, linkToken, onLinkDone }:
   const [items, setItems] = useState<TogetherItem[] | null>(null)
 
   const load = useCallback(() => {
-    api.together().then(setState).catch((e) => setMsg(e instanceof ApiError ? e.message : t('Failed to load')))
+    api.together().then(atRest).then(setState).catch((e) => setMsg(e instanceof ApiError ? e.message : t('Failed to load')))
   }, [t])
   useEffect(() => { load() }, [load])
 
   useEffect(() => {
     if (!linkToken) return
-    api.togetherPeek(linkToken).then(setIncomingLink).catch(() => setIncomingLink('bad'))
+    api.togetherPeek(linkToken).then(atRest).then(setIncomingLink).catch(() => setIncomingLink('bad'))
   }, [linkToken])
 
   function doneWithLink() {

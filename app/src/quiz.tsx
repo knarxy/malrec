@@ -3,7 +3,7 @@
 // app; "haven't seen it" and "skip" just move on and are not asked again.
 import { useCallback, useEffect, useState } from 'react'
 import { api, ApiError, type QuizCard } from './api'
-import { Drawer } from './drawer'
+import { atRest, Drawer } from './drawer'
 import { useI18n } from './i18n'
 
 const GOAL = 15
@@ -17,7 +17,7 @@ export function Quiz({ onClose, onRated }: { onClose: () => void; onRated: () =>
 
   const load = useCallback(async () => {
     try {
-      const r = await api.quiz(4)
+      const r = await api.quiz(4).then(atRest)
       setCards(r.cards)
     } catch (e) {
       setError(e instanceof ApiError ? e.message : t('Failed to load'))

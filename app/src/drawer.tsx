@@ -5,16 +5,33 @@ import { useI18n } from './i18n'
 
 const calm = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches
 
+/** How the panel moves beside the page, and on a phone, where it crosses the
+ *  whole screen (styles.css has the same width). There the quick start was two
+ *  thirds of the way in four frames, a flash instead of a movement: it takes a
+ *  little longer and spreads the way over more of them. */
+const PHONE = '(max-width: 580px)'
+const MOVE = {
+  page: { in: [240, 'cubic-bezier(.2, 0, 0, 1)'], out: [180, 'cubic-bezier(.4, 0, 1, 1)'] },
+  phone: { in: [320, 'cubic-bezier(.3, .3, .2, 1)'], out: [240, 'cubic-bezier(.4, 0, .6, 1)'] },
+} as const
+
+let moving: Promise<unknown> = Promise.resolve()
+/** Holds an answer back until the panel it belongs to has come to rest:
+ *  `api.x().then(atRest)`. Content that arrives on the way makes it jump. */
+export const atRest = <T,>(answer: T): Promise<T> => moving.then(() => answer)
+
 /** The panel in from its edge, or out again, and the page behind it dimmed
- *  along with it. */
+ *  along with it. Only transform and opacity: those go on while the page is
+ *  busy, a background's colour would wait for it. */
 function slide(d: HTMLDialogElement, out = false) {
-  const opts: KeyframeAnimationOptions = {
-    duration: out ? 180 : 240, fill: out ? 'forwards' : 'none',
-    easing: out ? 'cubic-bezier(.4, 0, 1, 1)' : 'cubic-bezier(.2, 0, 0, 1)',
-  }
+  const [dim, panel] = d.children
+  const [duration, easing] = MOVE[window.matchMedia(PHONE).matches ? 'phone' : 'page'][out ? 'out' : 'in']
+  const opts: KeyframeAnimationOptions = { duration, easing, fill: out ? 'forwards' : 'none' }
   const frames = (away: Keyframe) => (out ? [{}, away] : [away, {}])
-  d.animate(frames({ backgroundColor: 'transparent' }), opts)
-  return d.firstElementChild!.animate(frames({ transform: 'translateX(100%)' }), opts).finished
+  dim.animate(frames({ opacity: 0 }), opts)
+  const done = panel.animate(frames({ transform: 'translateX(100%)' }), opts).finished
+  if (!out) moving = done.catch(() => { /* closed on its way in */ })
+  return done
 }
 
 /** A native modal dialog, so Escape, the focus inside it and its way back to
@@ -76,6 +93,7 @@ export function Drawer({ label, className, closeText, onClose, onBack, children 
             // closes each new dialog once and opens it again)
             onClose={() => { if (ref.current && !ref.current.open) onClose() }}
             onClick={(e) => { if (e.target === ref.current) close() }}>
+      <div className="drawer-dim" />
       <div ref={panel} className={`drawer${className ? ` ${className}` : ''}`} tabIndex={-1}>
         <div className="drawer-close">
           {closeText ? <button onClick={close}>{closeText}</button> : (

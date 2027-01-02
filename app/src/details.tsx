@@ -4,7 +4,7 @@
 import { useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { api, ApiError, type Breakdown, type Reason, type Recommendation, type SimilarHit } from './api'
 import { compact, LineSkeleton, RateControl, unaired, useSeason } from './components'
-import { Drawer } from './drawer'
+import { atRest, Drawer } from './drawer'
 import { CONSENSUS, nameOf, OpenTitle, POPULARITY, startsWith, TitleLink, withTitles } from './explain'
 import { useI18n } from './i18n'
 
@@ -34,6 +34,8 @@ function Story({ text }: { text: string }) {
     const el = ref.current
     if (!el || open) return
     const measure = () => {
+      // the dialog is not open yet when this first runs: no height says nothing
+      if (!el.clientHeight) return
       const had = el.classList.contains('clamp')
       el.classList.add('clamp')
       const more = el.scrollHeight - el.clientHeight
@@ -236,7 +238,7 @@ function Why({ item, user, surface, rated }: {
     let alive = true
     setB(undefined)
     // rank 0 = looked up (search, a tag, a similar title): the general calibration applies
-    api.explain(user, mal_id, surface, onList)
+    api.explain(user, mal_id, surface, onList).then(atRest)
       .then((r) => alive && setB(r)).catch(() => alive && setB(null))
     return () => { alive = false }
   }, [user, mal_id, surface, onList])

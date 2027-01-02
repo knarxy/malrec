@@ -3,7 +3,7 @@
 // list's own with their scores.
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react'
 import { api, type TagTitle, type TagTitles } from './api'
-import { Drawer } from './drawer'
+import { atRest, Drawer } from './drawer'
 import { useI18n } from './i18n'
 
 export const OpenTag = createContext<((tag: string) => void) | null>(null)
@@ -54,7 +54,7 @@ export function TagPanel({ tag, user, onOpen, onClose }: {
   useEffect(() => {
     let alive = true
     setData(undefined)
-    api.tag(tag, user).then((d) => alive && setData(d)).catch(() => alive && setData(null))
+    api.tag(tag, user).then(atRest).then((d) => alive && setData(d)).catch(() => alive && setData(null))
     return () => { alive = false }
   }, [tag, user])
 
