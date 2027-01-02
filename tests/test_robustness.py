@@ -86,6 +86,37 @@ def test_the_nightly_sync_reads_approved_accounts_only(monkeypatch):
     assert asked and "status = 'approved'" in asked[0]
 
 
+def test_a_show_that_began_reaches_lists_that_did_not_change(monkeypatch):
+    """Every account gets the tabs that follow the season rebuilt: one whose
+    list moved with everything else, one whose list could not be read too, one
+    never built (no scores) not at all."""
+    users = [{"id": i, "mal_username": n, "built_from": b} for i, n, b in (
+        (1, "same", "x"), (2, "moved", "x"), (3, "private", "x"), (4, "empty", None),
+        (5, "broken", "x"))]
+    built: list = []
+
+    def sync_list(uid, name):
+        if name == "private":
+            raise RuntimeError("403")
+
+    def airing(uid):
+        built.append(("airing", uid))
+        if uid == 5:
+            raise ValueError("no model")
+    monkeypatch.setattr(db, "query", lambda sql, *a: users)
+    monkeypatch.setattr(refresh, "fingerprint", lambda uid: "x")
+    monkeypatch.setattr(refresh, "stale", lambda uid, before: uid == 2)
+    monkeypatch.setattr(refresh, "sync_list", sync_list)
+    monkeypatch.setattr(refresh, "rebuild_airing", airing)
+    monkeypatch.setattr("malrec.surfaces.build_all", lambda uid: built.append(("all", uid)))
+    out = {r["user"]: r for r in refresh.sync_all_users()}
+    assert built == [("airing", 1), ("all", 2), ("airing", 3), ("airing", 5)]
+    assert out["same"] == {"user": "same", "changed": False}
+    assert out["moved"] == {"user": "moved", "changed": True}
+    assert out["private"]["error"] == "RuntimeError: 403"
+    assert out["broken"]["error"] == "ValueError: no model"
+
+
 @pytest.fixture()
 def nightly_mal(monkeypatch):
     """The nightly sync against a fake MAL: `refused` are the tokens MAL

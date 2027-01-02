@@ -1,13 +1,18 @@
 #!/bin/sh
-# Nightly list sync (scheduled by /etc/cron.d/malrec): re-read every app
-# user's MAL list and rebuild those that changed. Mails the admin only when
-# something failed (malrec.notify). The === lines tell the admin panel where a
-# run begins and how it ended (malrec.joblog).
+# Nightly list sync (the last part of nightly.sh): what has begun or ended this
+# season (three requests), then every app user's MAL list; rebuilds those that
+# changed, and for the others the tabs that follow the season. Mails the admin
+# only when something failed (malrec.notify). The === lines tell the admin
+# panel where a run begins and how it ended (malrec.joblog).
 set -u
 cd /opt/malrec
 mkdir -p logs
 exec >>logs/users.log 2>&1
 echo "=== $(date -Is) nightly list sync ==="
+# without it the lists are built from what was read the night before
+flock -w 14400 logs/refresh.lock \
+    docker compose --profile lab run --rm -T lab malrec sync season \
+    || echo "season read failed (non-fatal)"
 out=$(flock -w 14400 logs/refresh.lock \
       docker compose --profile lab run --rm -T lab malrec sync users)
 rc=$?

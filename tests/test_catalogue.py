@@ -1,6 +1,9 @@
 """The catalogue's refresh: MAL's whole ranking every week (MalClient.catalogue,
-jobs.sync_catalog), AniList's every month (jobs.refresh_anilist)."""
+jobs.sync_catalog), this season's titles every night (jobs.sync_season),
+AniList's every month (jobs.refresh_anilist)."""
 from __future__ import annotations
+
+import datetime as dt
 
 import pytest
 
@@ -48,6 +51,39 @@ def test_every_page_is_stored_as_it_arrives(monkeypatch):
     with pytest.raises(RuntimeError):
         jobs.sync_catalog()
     assert [r["mal_id"] for r in stored] == [1, 2, 3] and all(r["mal_fetched_at"] for r in stored)
+
+
+def test_the_seasons_around_a_day():
+    assert jobs.seasons_around(dt.date(2027, 1, 2)) == [
+        (2027, "winter"), (2027, "spring"), (2026, "fall")]
+    assert jobs.seasons_around(dt.date(2026, 12, 31)) == [
+        (2026, "fall"), (2027, "winter"), (2026, "summer")]
+    from malrec.surfaces import _current_season
+    day = dt.date(2026, 1, 1)
+    while day.year == 2026:                       # the tab's own idea of the season
+        assert jobs.seasons_around(day)[0] == _current_season(day)
+        day += dt.timedelta(days=1)
+
+
+def test_the_nightly_read_of_the_seasons(monkeypatch):
+    asked, stored = [], []
+    lists = {"/anime/season/2026/fall": page(1, 2), "/anime/season/2027/winter": page(2, 3),
+             "/anime/season/2026/summer": page(4)}
+
+    def get(self, path, params=None, tries=5):
+        asked.append(path)
+        return lists[path]
+    monkeypatch.setattr(MalClient, "get", get)
+    monkeypatch.setattr(jobs, "MalClient", lambda: MalClient(client_id="test"))
+    monkeypatch.setattr(jobs, "_now", lambda: dt.datetime(2026, 12, 30, tzinfo=dt.UTC))
+    monkeypatch.setattr(jobs.store, "upsert_anime", lambda rows: stored.append(
+        [r["mal_id"] for r in rows]))
+    monkeypatch.setattr(jobs, "log_ingest", lambda *a: None)
+    assert jobs.sync_season() == {"season": 4}
+    assert asked == list(lists) and stored == [[1, 2], [2, 3], [4]]
+    lists["/anime/season/2026/fall"] = {"data": []}        # an answer, but no season
+    with pytest.raises(RuntimeError, match="fall 2026 is empty"):
+        jobs.sync_season()
 
 
 def test_the_monthly_round_reads_what_is_stale(monkeypatch):

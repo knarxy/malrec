@@ -33,6 +33,7 @@ function did(t: T, code: string, run: JobRun, liveModel: number | undefined, loc
     for (const k of ['unavailable', 'missed', 'retired']) if (d[k] > 0) parts.push(part(k))
   } else if (code === 'list_sync' && has('accounts')) {
     parts.push(part('accounts'), part('rebuilt', 'changed'))
+    if (has('season')) parts.push(part('season'))
     if (!run.problems?.length) parts.push(t('adm.did.clean'))
   } else if (code === 'backup' && has('mb')) {
     parts.push(size(d.mb), `${part('kept')} (${t('adm.did.total', { size: size(d.total_mb) })})`)

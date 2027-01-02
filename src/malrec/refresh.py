@@ -22,7 +22,23 @@ def state(user_id: int) -> dict:
 # Scores, status changes and Plan-to-Watch additions made on MyAnimeList itself
 # only reach the model through a list sync. This re-reads every app user's
 # list once a night (one or two requests each, plus a detail page for each
-# title new to the catalogue) and rebuilds only the users whose list changed.
+# title new to the catalogue) and rebuilds the users whose list changed. The
+# others get the tabs rebuilt that follow the season: a show that began
+# yesterday belongs in them, whether or not their list moved.
+
+# what a title's start or end moves: out of Coming Soon, into This Season, and
+# into Up Next or Side Stories for who finished what came before it
+AIRING_TABS = ("next_up", "side_stories", "this_season", "coming_soon")
+
+
+def rebuild_airing(user_id: int) -> None:
+    """AIRING_TABS from today's catalogue, about a second and a half."""
+    from .model import load_or_train
+    from .surfaces import BUILD_LIMIT, build_surface
+    model, run_id = load_or_train(user_id)
+    for surface in AIRING_TABS:
+        build_surface(user_id, surface, limit=BUILD_LIMIT, model=model, run_id=run_id)
+
 
 def fingerprint(user_id: int) -> str | None:
     from .db import scalar
@@ -94,31 +110,42 @@ def sync_list(user_id: int, name: str) -> str | None:
     return note
 
 
-def sync_all_users() -> list[dict]:
-    from .db import query
+def _sync_and_build(user_id: int, name: str) -> dict:
+    """One account of the nightly sync, its whole rebuild if its list changed."""
     from .model import invalidate_scorer
     from .surfaces import build_all
+    before = fingerprint(user_id)
+    try:
+        note = sync_list(user_id, name)
+    except Exception as e:  # noqa: BLE001 - one private/renamed list must not stop the rest
+        log.warning("nightly sync of %s failed: %s", name, e)
+        return {"user": name, "error": f"{type(e).__name__}: {e}"[:200]}
+    changed = stale(user_id, before)
+    if changed:
+        invalidate_scorer(user_id)
+        try:
+            build_all(user_id)
+        except Exception as e:  # noqa: BLE001 - e.g. an account with no scores yet
+            log.warning("rebuild of %s after sync failed: %s", name, e)
+            return {"user": name, "changed": True, "error": f"{type(e).__name__}: {e}"[:200]}
+    return {"user": name, "changed": changed, **({"note": note} if note else {})}
+
+
+def sync_all_users() -> list[dict]:
+    from .db import query
     out = []
     # approved accounts only: nothing is fetched for one that waits, was
     # rejected or is blocked (auth.callback, the sign-in page say so)
-    for u in query("SELECT id, mal_username FROM app_user WHERE status = 'approved' ORDER BY id"):
-        uid, name = u["id"], u["mal_username"]
-        before = fingerprint(uid)
-        try:
-            note = sync_list(uid, name)
-        except Exception as e:  # noqa: BLE001 - one private/renamed list must not stop the rest
-            log.warning("nightly sync of %s failed: %s", name, e)
-            out.append({"user": name, "error": f"{type(e).__name__}: {e}"[:200]})
-            continue
-        changed = stale(uid, before)
-        if changed:
-            invalidate_scorer(uid)
+    for u in query("SELECT id, mal_username, built_from FROM app_user"
+                   " WHERE status = 'approved' ORDER BY id"):
+        row = _sync_and_build(u["id"], u["mal_username"])
+        # a list that could not be read keeps its tabs current all the same;
+        # one never built (no scores) has none
+        if not row.get("changed") and u["built_from"] is not None:
             try:
-                build_all(uid)
-            except Exception as e:  # noqa: BLE001 - e.g. an account with no scores yet
-                log.warning("rebuild of %s after sync failed: %s", name, e)
-                out.append({"user": name, "changed": True,
-                            "error": f"{type(e).__name__}: {e}"[:200]})
-                continue
-        out.append({"user": name, "changed": changed, **({"note": note} if note else {})})
+                rebuild_airing(u["id"])
+            except Exception as e:  # noqa: BLE001
+                log.warning("season rebuild of %s failed: %s", u["mal_username"], e)
+                row.setdefault("error", f"{type(e).__name__}: {e}"[:200])
+        out.append(row)
     return out

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Nightly turn at the population sample (scheduled by /etc/cron.d/malrec):
+# Nightly turn at the population sample (the first part of nightly.sh):
 # reads what was posted on MAL's forum since the night before, takes in up to
 # 25 new people and reads lists again that are older than 60 days
 # (malrec sync sample: ~1,000 requests, 20 minutes). Before the list sync,

@@ -1,9 +1,9 @@
 #!/bin/sh
-# Weekly refresh (scheduled by /etc/cron.d/malrec): MAL's data on every anime
+# Weekly refresh (a part of nightly.sh on Mondays): MAL's data on every anime
 # (scores, members, status, dates; 63 requests), the relations of newly
 # announced seasons and films, AniList data of what is airing, upcoming or
-# recent, then every user's Coming Soon and This Season lists. The admin
-# gets the result by mail, or the log's tail if it failed (malrec.notify).
+# recent, then for every user the tabs that follow the season. The admin gets
+# the result by mail, or the log's tail if it failed (malrec.notify).
 set -u
 cd /opt/malrec
 mkdir -p logs

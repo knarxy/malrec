@@ -59,6 +59,15 @@ def test_one_account_far_up_in_a_long_log_is_not_lost(tmp_path):
                              {"code": "step", "detail": "learn-weights"}]
 
 
+def test_the_season_read_before_the_lists(tmp_path):
+    users = [{"user": "user_a", "changed": False}]
+    s = write(tmp_path, "list_sync", {"season": 431}, users, '{"cf_title_spread": 11.1}')
+    assert s["state"] == "ok" and s["did"] == {"accounts": 1, "rebuilt": 0, "season": 431}
+    s = write(tmp_path, "list_sync", "season read failed (non-fatal)", users)
+    assert s["state"] == "partial" and s["did"] == {"accounts": 1, "rebuilt": 0}
+    assert s["problems"] == [{"code": "step", "detail": "season read"}]
+
+
 def test_a_refused_model_is_no_failure(tmp_path):
     s = write(tmp_path, "monthly", 'anilist refreshed: {"scope":"all","due":30146,"fetched":20308}',
               {"candidate": 19, "prospective": {"status": "failed"}, "passed": False,

@@ -110,37 +110,41 @@ def sync_full(part: str = typer.Option("all", help="'mal', 'anilist', 'all' or '
 
 @sync_app.command("users")
 def sync_users_cmd() -> None:
-    """Re-read every app user's MAL list; rebuild those whose list changed."""
+    """Re-read every app user's MAL list; rebuild those whose list changed,
+    for the others the tabs that follow the season."""
     _setup()
     from .refresh import sync_all_users
     typer.echo(json.dumps(sync_all_users(), indent=2, default=str))
 
 
+@sync_app.command("season")
+def sync_season_cmd() -> None:
+    """MAL's data of the titles of this season, the next and the last one
+    (three requests); `sync users` after it puts them in the lists."""
+    _setup()
+    typer.echo(json.dumps(jobs.sync_season(), indent=2))
+
+
 @sync_app.command("upcoming")
-def sync_upcoming_cmd(rebuild: bool = typer.Option(True, help="rebuild every user's coming_soon "
-                                                   "and this_season")) -> None:
+def sync_upcoming_cmd(rebuild: bool = typer.Option(True, help="rebuild the tabs that follow the "
+                                                   "season for every user")) -> None:
     """MAL's data of every anime (63 requests), relations of newly announced
     titles, AniList for what is airing or recent."""
     _setup()
     from .ingest.jobs import sync_upcoming
     out = sync_upcoming()
     if rebuild:
-        from .model import load_or_train
-        from .surfaces import BUILD_LIMIT, build_surface
-        # this_season too: the AniList refresh moves the scores of exactly
-        # the shows it ranks
+        from .refresh import rebuild_airing
         failed = {}
         for r in query("SELECT id, mal_username FROM app_user WHERE status = 'approved'"
                        " ORDER BY id"):
             try:
-                model, run_id = load_or_train(r["id"])
-                for s in ("coming_soon", "this_season"):
-                    build_surface(r["id"], s, limit=BUILD_LIMIT, model=model, run_id=run_id)
+                rebuild_airing(r["id"])
             except Exception as e:  # noqa: BLE001 - one broken account must not skip the rest
                 logging.getLogger(__name__).warning("weekly rebuild for %s failed: %s",
                                                     r["mal_username"], e)
                 failed[r["mal_username"]] = f"{type(e).__name__}: {e}"[:200]
-        out["rebuilt"] = ("coming_soon and this_season for every user"
+        out["rebuilt"] = ("the tabs that follow the season for every user"
                           + (" except those failed" if failed else ""))
         if failed:
             out["failed"] = failed

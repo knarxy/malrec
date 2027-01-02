@@ -86,6 +86,36 @@ def sync_catalog() -> dict:
     return detail
 
 
+SEASONS = ("winter", "spring", "summer", "fall")
+
+
+def seasons_around(today: dt.date | None = None) -> list[tuple[int, str]]:
+    """Today's season, the next and the last one, the most needed first."""
+    d = today or _now().date()
+    now = d.year * 4 + (d.month - 1) // 3
+    return [(k // 4, SEASONS[k % 4]) for k in (now, now + 1, now - 1)]
+
+
+def sync_season() -> dict:
+    """What MAL says tonight about this season's titles - which have begun,
+    which have ended, how many people scored them. Three requests: the next
+    season for what starts early, the last one for what has just ended. The
+    weekly sync_catalog alone left a show that began on a Tuesday out of This
+    Season for six days."""
+    seen: set[int] = set()
+    with MalClient() as mal:
+        for k, (year, season) in enumerate(seasons_around()):
+            nodes = mal.season(year, season)
+            if not nodes and k == 0:
+                raise RuntimeError(f"MAL's list of {season} {year} is empty")
+            store.upsert_anime([normalise_node(x) | {"mal_fetched_at": _now()} for x in nodes])
+            seen.update(x["id"] for x in nodes)
+    detail = {"season": len(seen)}
+    log_ingest("sync_season", "ok", detail)
+    log.info("season: %d anime", len(seen))
+    return detail
+
+
 def _graph_targets(limit: int | None, only_missing: bool, scope: str) -> list[int]:
     """Which anime are worth a MAL detail call (one request each, ~1.5/s).
 

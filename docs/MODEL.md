@@ -84,12 +84,14 @@ is evaluated on a model that has read their own ratings.
 **Keeping the catalogue current.** Every Monday MAL's whole popularity ranking
 is read again (`jobs.sync_catalog`: every anime with its score, members,
 status and dates, 63 requests), so none of MAL's numbers is older than a week.
-AniList's data on what airs, is announced or is recent follows in the same job;
+This season's titles, the next one's and the last one's are read every night
+(`jobs.sync_season`, 3 requests): a show that began on a Tuesday is in This
+Season on Wednesday or Thursday, not on the next Monday. AniList's data on what airs, is announced or is recent follows in the same job;
 the whole catalogue has its turn in the monthly run, before the fit (`malrec
-sync anilist-refresh`, ~15 minutes). Detail pages (one request a title) are read once: what they add is
-shown as evidence, the model does not use it.
+sync anilist-refresh`, ~15 minutes). Detail pages (one request a title) are
+read once: what they add is shown as evidence, the model does not use it.
 
-**Keeping the sample current.** Every night at 02:45
+**Keeping the sample current.** Every night at 03:00
 `scripts/nightly_sample.sh` (`malrec sync sample`, ~1,000 requests, 20 minutes)
 reads what was posted on MAL's forum since the night before, and with what is
 left of its requests goes further back from where it last stopped:
@@ -445,11 +447,17 @@ its text, under an advisory lock and a 15-second lock timeout.
 
 | when | job | cost |
 |---|---|---|
-| nightly 02:45 | `scripts/nightly_sample.sh`: the population sample (section 1) | ~1,000 MAL requests |
-| nightly 03:15 | every approved account's list, rebuilds for those that changed | 1-2 MAL requests per user, plus new titles |
+| nightly 03:00 | `scripts/nightly.sh`, one after the other, about 35 minutes: | |
+| | the population sample (section 1) | ~1,000 MAL requests |
+| | on Mondays MAL's data on every anime, announcements, AniList for what airs | ~65-100 MAL requests |
+| | the titles of this season, the next and the last one; every approved account's list; a full rebuild for those that changed, Up Next, Side Stories, This Season and Coming Soon for the others | 3 MAL requests, 1-2 per user, plus new titles |
 | nightly 04:15 | `scripts/backup.sh`: `pg_dump -Fc`, read back, 7 kept, skipped below 20 GB free | ~340 MB each |
-| Mondays 03:45 | MAL's data on every anime, announcements, AniList for what airs; Coming Soon and This Season rebuilt | ~65-100 MAL requests |
-| 1st, 04:30 | `scripts/monthly_refresh.sh`: AniList for the whole catalogue (~15 minutes), new population model and learned orders (Safe Bets, Discover, Up Next), exam, rebuilds, report. After 04:00, when a host that updates itself may restart; started every night, it ends at once when the month is done | ~430 AniList requests |
+| 1st, 05:00 | `scripts/monthly_refresh.sh`: AniList for the whole catalogue (~15 minutes), new population model and learned orders (Safe Bets, Discover, Up Next), exam, rebuilds, report. Started every night, it ends at once when the month is done | ~430 AniList requests |
+
+A show is in This Season the morning after it has begun and 100 people have
+scored it, mostly a day or two after its first episode. Let a host that updates
+itself do so, and restart, before 03:00, and keep the hour before that free:
+daylight saving skips or repeats it.
 
 The MAL jobs share a lock. Dumps are not encrypted; only the MAL tokens inside
 are, with `TOKEN_KEY` from `.env`, which the dumps do not contain: keep a copy

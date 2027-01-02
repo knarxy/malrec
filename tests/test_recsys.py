@@ -261,7 +261,7 @@ def test_weekly_upcoming_rebuild_survives_a_broken_account(monkeypatch):
         return f"model{uid}", uid
 
     def fake_build(uid, surface, limit, model=None, run_id=None):
-        assert model == f"model{uid}"              # one model load serves both lists
+        assert model == f"model{uid}"              # one model load serves all lists
         built.append((uid, surface))
         return []
 
@@ -274,7 +274,8 @@ def test_weekly_upcoming_rebuild_survives_a_broken_account(monkeypatch):
     r = CliRunner().invoke(cli.app, ["sync", "upcoming"])
     assert r.exit_code == 0, r.output
     out = json.loads(r.output[r.output.index("{"):])
-    assert built == [(1, "coming_soon"), (1, "this_season"), (3, "coming_soon"), (3, "this_season")]
+    assert built == [(u, s) for u in (1, 3)
+                     for s in ("next_up", "side_stories", "this_season", "coming_soon")]
     assert list(out["failed"]) == ["u2"]
 
 

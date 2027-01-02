@@ -104,7 +104,8 @@ def _list_sync(lines: list[str]) -> Read:
         return {}, []
     bad = [u for u in rows if u.get("error")]
     return ({"accounts": len(rows),
-             "rebuilt": sum(bool(u.get("changed")) for u in rows if not u.get("error"))},
+             "rebuilt": sum(bool(u.get("changed")) for u in rows if not u.get("error")),
+             **_ints(_result(lines, "season"), "season")},
             [{"code": "account", "who": u["user"], "detail": u["error"]} for u in bad])
 
 

@@ -194,6 +194,14 @@ class MalClient:
                 return
             offset += limit
 
+    def season(self, year: int, season: str) -> list[dict]:
+        """A season's anime with their full fields: what starts in it and, for
+        the current one, everything else still airing (one request; 176 titles
+        on 2027-01-02, 250-300 later in a season)."""
+        d = self.get(f"/anime/season/{year}/{season}", {
+            "limit": 500, "nsfw": "true", "fields": NODE_FIELDS})
+        return [e["node"] for e in d.get("data") or []]
+
     def details(self, mal_id: int) -> dict:
         return self.get(f"/anime/{mal_id}", {"fields": DETAIL_FIELDS})
 

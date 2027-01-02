@@ -181,9 +181,9 @@ when background tasks fail, and when the scheduled jobs have run. Try it with
 
 <br>
 
-`scripts/malrec.cron` has a nightly list sync and backup, a weekly refresh of
-MyAnimeList's data and "coming soon", and a monthly refit of the population
-model. Adjust the path and copy it to `/etc/cron.d/malrec`.
+`scripts/malrec.cron` has a nightly job for what began airing and everyone's
+lists, a nightly backup, a weekly refresh of all of MyAnimeList's data, and a
+monthly refit of the population model. Adjust the path and copy it to `/etc/cron.d/malrec`.
 
 </details>
 
